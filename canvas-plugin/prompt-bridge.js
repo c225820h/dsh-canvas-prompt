@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.7.2";
+    const VERSION = "2.7.3";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -187,6 +187,56 @@ export default function (runtime) {
         });
     }
 
+    /**
+     * 新卡的落点：贴着目标卡，找一块不压到任何已有卡的空位。
+     * 以前用「已有 bridge- 节点数 × 卡高」算 y，参考图卡也计进去，越生成越往下跑（能到几千像素外），
+     * 清掉克隆卡又回到原位，于是既「太远」又「总在同一处」。改成按真实几何找空位，
+     * 优先放在目标卡右侧同一行，其次左侧，最后才向下排。
+     */
+    function placeNearTarget(nodes, target, width, height, options = {}) {
+        const gap = Number.isFinite(Number(options.gap)) ? Number(options.gap) : 32;
+        const prefer = options.prefer === "left" ? "left" : "right";
+        const num = (value, fallback) => (Number.isFinite(Number(value)) ? Number(value) : fallback);
+        const tx = num(target && target.position && target.position.x, 0);
+        const ty = num(target && target.position && target.position.y, 0);
+        const tw = num(target && target.width, 320);
+        const th = num(target && target.height, 320);
+        const w = num(width, tw) || 320;
+        const h = num(height, th) || 320;
+        // 目标卡本身也算占位，否则会正好压在自己身上。
+        const occupied = [];
+        for (const node of nodes || []) {
+            if (!node) continue;
+            occupied.push({
+                x: num(node.position && node.position.x, 0),
+                y: num(node.position && node.position.y, 0),
+                w: num(node.width, 320),
+                h: num(node.height, 320),
+            });
+        }
+        for (const rect of options.extra || []) {
+            occupied.push({ x: num(rect.x, 0), y: num(rect.y, 0), w: num(rect.width, 320), h: num(rect.height, 320) });
+        }
+        const free = (x, y) => !occupied.some((rect) => x < rect.x + rect.w + gap
+            && x + w + gap > rect.x
+            && y < rect.y + rect.h + gap
+            && y + h + gap > rect.y);
+        // 先在同一行往两侧排（顺序与投递顺序一致），这一行占满才整体下移一行。
+        const firstSide = prefer === "left" ? -1 : 1;
+        for (let row = 0; row < 24; row += 1) {
+            const y = ty + row * (h + gap);
+            for (const side of [firstSide, -firstSide]) {
+                for (let k = 0; k < 32; k += 1) {
+                    const x = side > 0
+                        ? tx + tw + gap + k * (w + gap)
+                        : tx - w - gap - k * (w + gap);
+                    if (free(x, y)) return { x, y };
+                }
+            }
+        }
+        return { x: tx + tw + gap, y: ty + th + gap };
+    }
+
     /** 按 id / 标题解一条消息里显式指定的目标（可选，用于临时改投）。 */
     function pickByHint(nodes, hint) {        const raw = String(hint || "").trim();
         if (!raw) return null;
@@ -336,8 +386,11 @@ export default function (runtime) {
                     const summary = [];
                     let handled = 0;
                     let spawned = 0;
-                    // 已存在的克隆卡数量决定下一个网格格子，这样跨轮次建卡也不会叠在一起。
+                    // 只用于给克隆卡编号；落点交给 placeNearTarget 按真实几何算。
                     let slot = (current.getNodes?.() || []).filter((node) => String(node.id).startsWith("bridge-")).length;
+                    // 本轮已经排出去的卡（参考图/克隆卡），避免同一轮里新卡互相压住。
+                    const placedRects = [];
+                    const graphNodes = current.getNodes?.() || [];
 
                     for (const item of items) {
                         // 目标：消息显式指定 > 画布连线
@@ -389,13 +442,16 @@ export default function (runtime) {
                                 }
                                 const size = await imageSizeOf(source.url);
                                 const imageId = `bridge-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                                // 参考图放目标卡左侧，多张时依次往左排，不再叠在同一格。
+                                const imagePos = placeNearTarget(graphNodes, match, size.width, size.height, { prefer: "left", extra: placedRects });
+                                placedRects.push({ x: imagePos.x, y: imagePos.y, width: size.width, height: size.height });
                                 current.applyOps([
                                     {
                                         type: "add_node",
                                         id: imageId,
                                         nodeType: "image",
                                         title: `参考图 ${String(source.name || "").slice(0, 32)}`.trim(),
-                                        position: { x: (match.position?.x || 0) - size.width - 64, y: match.position?.y || 0 },
+                                        position: imagePos,
                                         width: size.width,
                                         height: size.height,
                                         metadata: { content: source.url, status: "success", prompt: "" },
@@ -413,9 +469,9 @@ export default function (runtime) {
                             spawned += 1;
                             slot += 1;
                             const id = `bridge-${match.type}-${Date.now()}-${spawned}`;
-                            // 排布：新卡从目标卡正下方开始，按队列顺序自上下排成一列。
-                            // 第 1 条紧贴目标卡下方，第 2 条再往下一格，读图顺序与投递顺序一致。
-                            const stepY = Math.round((match.height || 320) + 64);
+                            // 落点：贴着目标卡找空位（优先右侧同一行），不再按“已有节点数 × 卡高”往下漂。
+                            const clonePos = placeNearTarget(graphNodes, match, match.width, match.height, { extra: placedRects });
+                            placedRects.push({ x: clonePos.x, y: clonePos.y, width: match.width, height: match.height });
                             // 只继承配置，剥掉上一轮的结果与任务状态
                             const pristine = { ...(match.metadata || {}) };
                             RESULT_KEYS.forEach((key) => delete pristine[key]);
@@ -432,10 +488,7 @@ export default function (runtime) {
                                     id,
                                     nodeType: match.type,
                                     title: `${titleOf(match)} #${slot + 1}`,
-                                    position: {
-                                        x: match.position?.x || 0,
-                                        y: (match.position?.y || 0) + stepY * slot,
-                                    },
+                                    position: clonePos,
                                     width: match.width,
                                     height: match.height,
                                     metadata: { ...pristine, ...patchFor(match, text) },
