@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.6.0";
+    const VERSION = "2.6.1";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -359,25 +359,40 @@ export default function (runtime) {
                         const reuse = !clonePerItem || !alreadySeeded;
                         let ops;
 
-                        // v2：先把参考图建成图片卡，再连到目标卡。图片卡 content 直接放 URL，
+                        // v2：参考图落到图片卡上，再连到目标卡。图片卡 content 直接放 URL，
                         // 画布遇到 http 地址会外链渲染，不进 IndexedDB。
-                        // 先 add 再 connect 分两次提交：同一批里新建的节点还没进图，连线会丢。
+                        // v2.6.1：目标卡上游已经有图片节点时直接改那张的 content，不再另建一张；
+                        // 想强制每张都新建，把 metadata.bridgeReuseImage 设为 false。
                         if (item.image && item.image.url) {
-                            const size = await imageSizeOf(item.image.url);
-                            const imageId = `bridge-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-                            current.applyOps([
-                                {
-                                    type: "add_node",
-                                    id: imageId,
-                                    nodeType: "image",
-                                    title: `参考图 ${String(item.image.name || "").slice(0, 32)}`.trim(),
-                                    position: { x: (match.position?.x || 0) - size.width - 64, y: match.position?.y || 0 },
-                                    width: size.width,
-                                    height: size.height,
-                                    metadata: { content: item.image.url, status: "success", prompt: "" },
-                                },
-                            ]);
-                            current.applyOps([{ type: "connect_nodes", fromNodeId: imageId, toNodeId: match.id }]);
+                            const existing = upstreamImages(current, match.id);
+                            const canReuse = existing.length > 0 && selfMeta.bridgeReuseImage !== false;
+                            if (canReuse) {
+                                const host = existing[0];
+                                current.applyOps([
+                                    {
+                                        type: "update_node",
+                                        id: host.id,
+                                        metadata: { content: item.image.url, status: "success", prompt: "" },
+                                    },
+                                ]);
+                            } else {
+                                const size = await imageSizeOf(item.image.url);
+                                const imageId = `bridge-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                                current.applyOps([
+                                    {
+                                        type: "add_node",
+                                        id: imageId,
+                                        nodeType: "image",
+                                        title: `参考图 ${String(item.image.name || "").slice(0, 32)}`.trim(),
+                                        position: { x: (match.position?.x || 0) - size.width - 64, y: match.position?.y || 0 },
+                                        width: size.width,
+                                        height: size.height,
+                                        metadata: { content: item.image.url, status: "success", prompt: "" },
+                                    },
+                                ]);
+                                // 先 add 再 connect 分两次提交：同一批里新建的节点还没进图，连线会丢。
+                                current.applyOps([{ type: "connect_nodes", fromNodeId: imageId, toNodeId: match.id }]);
+                            }
                         }
 
                         if (reuse) {
