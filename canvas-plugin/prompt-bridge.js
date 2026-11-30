@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.7.1";
+    const VERSION = "2.7.2";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -413,12 +413,9 @@ export default function (runtime) {
                             spawned += 1;
                             slot += 1;
                             const id = `bridge-${match.type}-${Date.now()}-${spawned}`;
-                            // 排布：从目标卡右下开始铺成网格。两个方向同时累加会斜着跑到几千像素外，
-                            // 九张卡一排到底又太宽，取 3 列折中。
-                            const stepX = Math.round((match.width || 320) + 48);
-                            const stepY = Math.round((match.height || 320) + 48);
-                            const col = (slot - 1) % 3;
-                            const row = Math.floor((slot - 1) / 3);
+                            // 排布：新卡从目标卡正下方开始，按队列顺序自上下排成一列。
+                            // 第 1 条紧贴目标卡下方，第 2 条再往下一格，读图顺序与投递顺序一致。
+                            const stepY = Math.round((match.height || 320) + 64);
                             // 只继承配置，剥掉上一轮的结果与任务状态
                             const pristine = { ...(match.metadata || {}) };
                             RESULT_KEYS.forEach((key) => delete pristine[key]);
@@ -436,8 +433,8 @@ export default function (runtime) {
                                     nodeType: match.type,
                                     title: `${titleOf(match)} #${slot + 1}`,
                                     position: {
-                                        x: (match.position?.x || 0) + stepX * (col + 1),
-                                        y: (match.position?.y || 0) + stepY * (row + 1),
+                                        x: match.position?.x || 0,
+                                        y: (match.position?.y || 0) + stepY * slot,
                                     },
                                     width: match.width,
                                     height: match.height,
