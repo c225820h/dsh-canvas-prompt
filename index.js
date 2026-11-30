@@ -13,10 +13,11 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import http from 'node:http'
 import { networkInterfaces } from 'node:os'
-import { extname } from 'node:path'
+import { basename, extname } from 'node:path'
 
 import z from '@deepseek-ai/schemastery'
 
@@ -32,9 +33,16 @@ export const inject = ['tools']
  */
 const CONTRACT = 2
 
-/** Reference images served to the canvas: id -> { body, type, at }. */
+/**
+ * Reference images served to the canvas, id -> entry:
+ *   { path, type, size, at }  local file, streamed from disk (no resident copy)
+ *   { body, type, at }        in-memory bytes, only for data: URLs (no file behind it)
+ */
 const images = new Map()
+/** data: URL 的字节只能在内存里，短一点。 */
 const IMAGE_TTL_MS = 30 * 60 * 1000
+/** 磁盘文件只记路径，删的只是记录，留久一点免得画布开晚了取不到。 */
+const FILE_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_IMAGES = 40
 /** 单条提示词最多带几张参考图；与工作流 refs.max 对齐（Qwen 2.1 的 images 槽位上限 10）。 */
 const MAX_IMAGES_PER_ITEM = 10
@@ -51,7 +59,8 @@ const MIME_BY_EXT = {
 function sweepImages() {
   const now = Date.now()
   for (const [id, entry] of images) {
-    if (now - entry.at > IMAGE_TTL_MS) images.delete(id)
+    const ttl = entry.path ? FILE_TTL_MS : IMAGE_TTL_MS
+    if (now - entry.at > ttl) images.delete(id)
   }
   while (images.size > MAX_IMAGES) {
     const oldest = images.keys().next()
@@ -70,39 +79,44 @@ function lanAddress() {
   return '127.0.0.1'
 }
 
+const baseUrl = (port) => `http://${lanAddress()}:${port}`
+
 /**
  * Turn whatever the agent passed into a URL the canvas can load.
  * Accepts an absolute local path, a data: URL, or an http(s) URL.
+ * 本地路径不再读进内存：只记路径，字节在 /img/ 请求时从磁盘流出去。
  */
 async function stageImage(input, port) {
   const raw = String(input || '').trim()
   if (!raw) return null
 
-  let body
-  let type
-  let ext
+  // 已经是可取地址：直接透传，不占内存也不落盘。
+  if (/^https?:\/\//i.test(raw)) {
+    return { url: raw, name: raw.split('/').pop() || 'image', bytes: 0 }
+  }
+
+  sweepImages()
 
   if (/^data:/i.test(raw)) {
     const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(raw)
     if (!match) throw new Error('image: malformed data URL')
     const mime = (match[1] || 'image/png').toLowerCase()
-    body = match[2] ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'utf8')
-    type = mime
-    ext = Object.keys(MIME_BY_EXT).find((key) => MIME_BY_EXT[key] === mime) || '.png'
-  } else if (/^https?:\/\//i.test(raw)) {
-    // Already fetchable: let the canvas load it directly.
-    return { url: raw, name: raw.split('/').pop() || 'image', bytes: 0 }
-  } else {
-    body = await readFile(raw)
-    ext = extname(raw).toLowerCase() || '.png'
-    type = MIME_BY_EXT[ext] || 'image/png'
-    if (!MIME_BY_EXT[ext]) ext = '.png'
+    const body = match[2] ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'utf8')
+    const ext = Object.keys(MIME_BY_EXT).find((key) => MIME_BY_EXT[key] === mime) || '.png'
+    const id = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}${ext}`
+    images.set(id, { body, type: mime, at: Date.now() })
+    return { url: `${baseUrl(port)}/img/${id}`, name: `inline${ext}`, bytes: body.length }
   }
 
-  sweepImages()
+  // 本地文件：stat 一下确认存在可读，内存里只留路径与大小。
+  const info = await stat(raw)
+  if (!info.isFile()) throw new Error(`image: not a file: ${raw}`)
+  const detected = extname(raw).toLowerCase()
+  const type = MIME_BY_EXT[detected] || 'image/png'
+  const ext = MIME_BY_EXT[detected] ? detected : '.png'
   const id = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}${ext}`
-  images.set(id, { body, type, at: Date.now() })
-  return { url: `http://${lanAddress()}:${port}/img/${id}`, name: raw.split('/').pop() || id, bytes: body.length }
+  images.set(id, { path: raw, type, size: info.size, at: Date.now() })
+  return { url: `${baseUrl(port)}/img/${id}`, name: basename(raw) || id, bytes: info.size }
 }
 
 const DEFAULT_PORT = 8799
@@ -163,13 +177,28 @@ function createInboxServer() {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         return res.end('image expired or unknown')
       }
-      res.writeHead(200, {
+      const headers = {
         'content-type': entry.type,
-        'content-length': entry.body.length,
         'access-control-allow-origin': '*',
         'cache-control': 'no-store',
-      })
-      return res.end(entry.body)
+      }
+      if (!entry.path) {
+        res.writeHead(200, { ...headers, 'content-length': entry.body.length })
+        return res.end(entry.body)
+      }
+      // 磁盘文件：边读边发，内存里不留整张图。
+      let size = entry.size || 0
+      try {
+        size = (await stat(entry.path)).size
+      } catch {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+        return res.end('image file missing')
+      }
+      res.writeHead(200, { ...headers, 'content-length': size })
+      const stream = createReadStream(entry.path)
+      stream.on('error', () => res.destroy())
+      stream.pipe(res)
+      return
     }
     if (req.method === 'GET' && url.pathname === '/queue') {
       return json(res, 200, { ok: true, contract: CONTRACT, items: inbox.items, nextId: inbox.seq + 1 })
