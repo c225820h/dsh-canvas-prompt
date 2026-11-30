@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.6.2";
+    const VERSION = "2.7.0";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -362,33 +362,43 @@ export default function (runtime) {
 
                         // v2：参考图落到图片卡上，再连到目标卡。图片卡 content 直接放 URL，
                         // 画布遇到 http 地址会外链渲染，不进 IndexedDB。
-                        // v2.6.1：目标卡上游已经有图片节点时直接改那张的 content，不再另建一张；
-                        // 想强制每张都新建，把 metadata.bridgeReuseImage 设为 false。
-                        if (item.image && item.image.url) {
-                            const existing = upstreamImages(current, match.id);
-                            const canReuse = existing.length > 0 && selfMeta.bridgeReuseImage !== false;
-                            if (canReuse) {
-                                const host = existing[0];
-                                current.applyOps([
-                                    {
-                                        type: "update_node",
-                                        id: host.id,
-                                        metadata: { content: item.image.url, status: "success", prompt: "" },
-                                    },
-                                ]);
-                            } else {
-                                const size = await imageSizeOf(item.image.url);
+                        // v2.6.1：上游已有图片节点时改那张的 content，不再另建。
+                        // v2.7.0：支持一次带多张（item.images 数组），按数组顺序依次占用上游图片节点；
+                        // 不够就补建并连在末尾，多出来的上游图会断开，保证 image_1..N 与投递顺序一致。
+                        const incoming = Array.isArray(item.images) && item.images.length
+                            ? item.images.filter((one) => one && one.url)
+                            : item.image && item.image.url
+                              ? [item.image]
+                              : [];
+                        if (incoming.length) {
+                            const existing = selfMeta.bridgeReuseImage === false ? [] : upstreamImages(current, match.id);
+                            if (existing.length > incoming.length) {
+                                const connections = current.getConnections?.() || [];
+                                const hostIds = new Set(existing.slice(incoming.length).map((one) => one.id));
+                                const stale = connections.filter((conn) => conn.toNodeId === match.id && hostIds.has(conn.fromNodeId));
+                                if (stale.length) current.applyOps([{ type: "delete_connections", ids: stale.map((conn) => conn.id) }]);
+                            }
+                            for (let i = 0; i < incoming.length; i += 1) {
+                                const source = incoming[i];
+                                const host = existing[i];
+                                if (host) {
+                                    current.applyOps([
+                                        { type: "update_node", id: host.id, metadata: { content: source.url, status: "success", prompt: "" } },
+                                    ]);
+                                    continue;
+                                }
+                                const size = await imageSizeOf(source.url);
                                 const imageId = `bridge-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
                                 current.applyOps([
                                     {
                                         type: "add_node",
                                         id: imageId,
                                         nodeType: "image",
-                                        title: `参考图 ${String(item.image.name || "").slice(0, 32)}`.trim(),
+                                        title: `参考图 ${String(source.name || "").slice(0, 32)}`.trim(),
                                         position: { x: (match.position?.x || 0) - size.width - 64, y: match.position?.y || 0 },
                                         width: size.width,
                                         height: size.height,
-                                        metadata: { content: item.image.url, status: "success", prompt: "" },
+                                        metadata: { content: source.url, status: "success", prompt: "" },
                                     },
                                 ]);
                                 // 先 add 再 connect 分两次提交：同一批里新建的节点还没进图，连线会丢。

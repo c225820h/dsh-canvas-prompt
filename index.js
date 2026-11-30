@@ -36,6 +36,8 @@ const CONTRACT = 2
 const images = new Map()
 const IMAGE_TTL_MS = 30 * 60 * 1000
 const MAX_IMAGES = 40
+/** 单条提示词最多带几张参考图；与工作流 refs.max 对齐（Qwen 2.1 的 images 槽位上限 10）。 */
+const MAX_IMAGES_PER_ITEM = 10
 const MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -181,12 +183,27 @@ function createInboxServer() {
       }
       const text = String((payload && payload.text) || '').trim()
       if (!text) return json(res, 400, { ok: false, error: 'text is required' })
-      const image = payload && payload.image && typeof payload.image === 'object' ? payload.image : null
+      // 兼容两种写法：images 数组（按顺序），或单个 image。item 里同时给出 image 与 images，
+      // 让只认 image 的旧画布插件仍然能跑，新插件按 images 的顺序接线。
+      const rawImages = Array.isArray(payload && payload.images)
+        ? payload.images
+        : payload && payload.image
+          ? [payload.image]
+          : []
+      const images = rawImages
+        .filter((entry) => entry && typeof entry === 'object' && entry.url)
+        .slice(0, MAX_IMAGES_PER_ITEM)
+        .map((entry) => ({
+          url: String(entry.url),
+          name: String(entry.name || ''),
+          width: Number(entry.width) || 0,
+          height: Number(entry.height) || 0,
+        }))
       const item = {
         id: (inbox.seq += 1),
         target: String((payload && payload.target) || '').trim(),
         text,
-        ...(image && image.url ? { image: { url: String(image.url), name: String(image.name || ''), width: Number(image.width) || 0, height: Number(image.height) || 0 } } : {}),
+        ...(images.length ? { image: images[0], images } : {}),
         at: Date.now(),
       }
       inbox.items.push(item)
@@ -269,7 +286,13 @@ export function apply(ctx, config) {
       image: {
         type: 'string',
         description:
-          'Optional reference image: an absolute local path (e.g. a DSH attachment), a data: URL, or an http(s) URL. The canvas adds an image node upstream of the target and connects it before writing the prompt.',
+          'Optional single reference image: an absolute local path (e.g. a DSH attachment), a data: URL, or an http(s) URL. Shorthand for a one-element `images`.',
+      },
+      images: {
+        type: 'array',
+        items: { type: 'string' },
+        description:
+          'Optional reference images in order (up to 10): absolute local paths, data: URLs, or http(s) URLs. The canvas wires them into the target node in exactly this order as image_1, image_2, ...',
       },
     },
     output: {
@@ -281,7 +304,8 @@ export function apply(ctx, config) {
           pending: { type: 'number', description: 'Queued prompts waiting for the canvas page, including this one.' },
           id: { type: 'number', description: 'Queue id of this prompt.' },
           port: { type: 'number', description: 'Inbox port the canvas card must poll.' },
-          imageUrl: { type: 'string', description: 'URL the canvas will load the reference image from, when one was attached.' },
+          imageUrl: { type: 'string', description: 'URL of the first attached reference image, when one was attached.' },
+          imageUrls: { type: 'array', items: { type: 'string' }, description: 'URLs of every attached reference image, in the order they will be wired as image_1, image_2, ...' },
         },
       },
       render: (_args, value) =>
@@ -289,7 +313,9 @@ export function apply(ctx, config) {
           {
             type: 'text',
             text: `已入队（#${value.id}，待处理 ${value.pending} 条）。画布卡片轮询 :${value.port}，会写入你选中的节点${
-              value.imageUrl ? '，并先把参考图建成图片卡连上去' : ''
+              Array.isArray(value.imageUrls) && value.imageUrls.length
+                ? `，并按顺序把 ${value.imageUrls.length} 张参考图建成图片卡连上去`
+                : ''
             }。`,
           },
         ],
@@ -297,21 +323,31 @@ export function apply(ctx, config) {
     async execute(args) {
       const prompt = String((args && args.prompt) || '').trim()
       if (!prompt) throw new Error('prompt must not be empty')
-      const staged = await stageImage(args && args.image, listeningPort)
+      // 顺序：单张 image 在前，然后按 images 给出的顺序；同一路径去重，最多 MAX_IMAGES_PER_ITEM 张。
+      const inputs = []
+      if (args && args.image) inputs.push(String(args.image))
+      if (Array.isArray(args && args.images)) for (const entry of args.images) if (entry) inputs.push(String(entry))
+      const unique = []
+      for (const entry of inputs) if (!unique.includes(entry)) unique.push(entry)
+      const staged = []
+      for (const entry of unique.slice(0, MAX_IMAGES_PER_ITEM)) {
+        const one = await stageImage(entry, listeningPort)
+        if (one) staged.push(one)
+      }
       const data = await requestJson(`${local()}/prompt`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           text: prompt,
           target: String((args && args.target) || '').trim(),
-          ...(staged ? { image: staged } : {}),
+          ...(staged.length ? { images: staged } : {}),
         }),
       })
       return {
         pending: Number(data.pending) || 0,
         id: Number(data.item && data.item.id) || 0,
         port: listeningPort,
-        ...(staged ? { imageUrl: staged.url } : {}),
+        ...(staged.length ? { imageUrls: staged.map((one) => one.url) } : {}),
       }
     },
   })
