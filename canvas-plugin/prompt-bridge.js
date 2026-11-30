@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.6.1";
+    const VERSION = "2.6.2";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -355,8 +355,9 @@ export default function (runtime) {
                         }
 
                         const mode = shouldRun ? generationModeOf(match) : "";
-                        // 第一条落到连好的卡上，之后每一条各建一张新卡
-                        const reuse = !clonePerItem || !alreadySeeded;
+                        // 单条投递永远落到连好的那张卡上（不再克隆）；只有一次来多条时，
+                        // 第一条用连线卡、第二条起才各建一张，避免每推一条就多一张卡。
+                        const reuse = !clonePerItem || items.length === 1 || !alreadySeeded;
                         let ops;
 
                         // v2：参考图落到图片卡上，再连到目标卡。图片卡 content 直接放 URL，
