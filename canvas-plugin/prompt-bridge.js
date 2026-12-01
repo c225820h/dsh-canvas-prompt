@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.7.3";
+    const VERSION = "2.7.4";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -222,11 +222,15 @@ export default function (runtime) {
             && y < rect.y + rect.h + gap
             && y + h + gap > rect.y);
         // 先在同一行往两侧排（顺序与投递顺序一致），这一行占满才整体下移一行。
+        // 每侧最多 perRow 张；不限的话右侧永远找得到空位，卡片会排成一条越来越长的横排。
+        const perRow = Number.isFinite(Number(options.perRow)) && Number(options.perRow) > 0
+            ? Math.floor(Number(options.perRow))
+            : 2;
         const firstSide = prefer === "left" ? -1 : 1;
         for (let row = 0; row < 24; row += 1) {
             const y = ty + row * (h + gap);
             for (const side of [firstSide, -firstSide]) {
-                for (let k = 0; k < 32; k += 1) {
+                for (let k = 0; k < perRow; k += 1) {
                     const x = side > 0
                         ? tx + tw + gap + k * (w + gap)
                         : tx - w - gap - k * (w + gap);
