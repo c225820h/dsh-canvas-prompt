@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.7.4";
+    const VERSION = "2.8.0";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 2;
     const POLL_MS = 1500;
@@ -328,6 +328,25 @@ export default function (runtime) {
 
     /* ---------- 卡片表面 ---------- */
 
+    // 轮询挂在模块作用域，而不是节点组件里：卡片滚出视野被卸载时也要继续取件。
+    // 每个桥节点一条记录，卸载只清 UI 回调，tick 留着跑；节点真被删了才移除。
+    const drivers = new Map();
+    let driverLoop = null;
+
+    function ensureDriverLoop() {
+        if (driverLoop) return;
+        driverLoop = setInterval(() => {
+            for (const [id, entry] of drivers) {
+                const ctx = entry.ctxRef && entry.ctxRef.current;
+                if (!ctx || !ctx.getNode || !ctx.getNode(id)) {
+                    drivers.delete(id);
+                    continue;
+                }
+                void entry.tick();
+            }
+        }, POLL_MS);
+    }
+
     function Content({ ctx }) {
         const palette = paletteOf(ctx.theme);
         const [connected, setConnected] = useState(false);
@@ -339,6 +358,19 @@ export default function (runtime) {
 
         const ctxRef = useRef(ctx);
         ctxRef.current = ctx;
+        const uiRef = useRef(null);
+        uiRef.current = {
+            connected: setConnected,
+            pending: setPending,
+            queue: setQueue,
+            mismatch: setMismatch,
+            legacy: setLegacy,
+            last: setLast,
+        };
+        const ui = (key, value) => {
+            const setter = uiRef.current && uiRef.current[key];
+            if (setter) setter(value);
+        };
 
         const meta = ctx.node?.metadata || {};
         const bridgeBase = baseOf(ctx.node);
@@ -346,11 +378,10 @@ export default function (runtime) {
         const autoRun = meta.bridgeAutoRun !== false;
 
         useEffect(() => {
-            let stopped = false;
             let busy = false;
 
             const tick = async () => {
-                if (stopped || busy) return;
+                if (busy) return;
                 busy = true;
                 try {
                     const current = ctxRef.current;
@@ -361,20 +392,20 @@ export default function (runtime) {
                     const remoteContract = data ? data.contract : undefined;
                     if (remoteContract === undefined || remoteContract === null) {
                         // 旧版邮筒还没有 contract 字段：照常工作，只提示升级
-                        setLegacy(true);
-                        setMismatch(false);
+                        ui("legacy", true);
+                        ui("mismatch", false);
                     } else if (Number(remoteContract) !== CONTRACT) {
-                        setConnected(false);
-                        setMismatch(true);
+                        ui("connected", false);
+                        ui("mismatch", true);
                         return;
                     } else {
-                        setLegacy(false);
-                        setMismatch(false);
+                        ui("legacy", false);
+                        ui("mismatch", false);
                     }
                     const items = Array.isArray(data && data.items) ? data.items : [];
-                    setConnected(true);
-                    setPending(items.length);
-                    setQueue(items.slice(0, 8));
+                    ui("connected", true);
+                    ui("pending", items.length);
+                    ui("queue", items.slice(0, 8));
                     if (!items.length) return;
 
                     const all = (current.getNodes?.() || []).filter(supportsWrite);
@@ -407,13 +438,13 @@ export default function (runtime) {
                                 body: JSON.stringify({ ids: [item.id] }),
                             }).catch(() => undefined);
                             done.push(item.id);
-                            setLast(`跳过 #${item.id}：这张卡还没有连到目标节点`);
+                            ui("last", `跳过 #${item.id}：这张卡还没有连到目标节点`);
                             continue;
                         }
 
                         const mode = shouldRun ? generationModeOf(match) : "";
-                        // 单条投递永远落到连好的那张卡上（不再克隆）；只有一次来多条时，
-                        // 第一条用连线卡、第二条起才各建一张，避免每推一条就多一张卡。
+                        // 连线卡只吃第一条（bridgeFirstDone 标记）；之后每一条各建一张新卡，
+                        // 分几次投递也一样，判定只看连线卡用没用过。
                         const reuse = !clonePerItem || !alreadySeeded;
                         let ops;
 
@@ -518,22 +549,24 @@ export default function (runtime) {
                     }
 
                     if (summary.length) {
-                        setLast(summary.length > 1 ? `共 ${summary.length} 条：${summary.join("；")}` : summary[0]);
+                        ui("last", summary.length > 1 ? `共 ${summary.length} 条：${summary.join("；")}` : summary[0]);
                     }
 
-                    if (done.length) setPending((n) => Math.max(0, items.length - done.length));
+                    if (done.length) ui("pending", (n) => Math.max(0, items.length - done.length));
                 } catch {
-                    setConnected(false);
+                    ui("connected", false);
                 } finally {
                     busy = false;
                 }
             };
 
-            tick();
-            const timer = setInterval(tick, POLL_MS);
+            drivers.set(ctx.node.id, { tick, ctxRef });
+            ensureDriverLoop();
+            void tick();
             return () => {
-                stopped = true;
-                clearInterval(timer);
+                // 组件卸载只断开 UI 回调；tick 继续在模块级循环里取件，
+                // 节点被删时由 ensureDriverLoop 里的 getNode 检查清掉。
+                uiRef.current = null;
             };
         }, []);
 
