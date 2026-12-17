@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Canvas prompt bridge",
-    "description": "Queue prompts for the Infinite Canvas on the LAN. A canvas-side plugin writes each prompt into the node selected there, so the user only runs the generation.",
+    "description": "Bridge prompts and images between DeepSeek Harness and an Infinite Canvas on your LAN: DSH can write prompts into canvas nodes, and the canvas can send images for DSH to caption or turn into prompts.",
     "detail": "docs/DETAIL.md"
   }
 }

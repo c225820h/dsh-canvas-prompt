@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "画布提示词桥",
-    "description": "把提示词发到局域网内 Infinite Canvas 的提示词桥：画布侧的插件会把它写进你在画布上选中的节点，你只需要点生成。",
+    "description": "在 DeepSeek Harness 与局域网 Infinite Canvas 的提示词桥之间双向传递：DSH 发提示词写进画布节点；画布点按钮发图，DSH 看图写提示词再写回。",
     "detail": "docs/DETAIL.md"
   }
 }

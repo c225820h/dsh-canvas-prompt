@@ -2,21 +2,25 @@
 
 在 DeepSeek Harness 里写提示词，直接落到局域网里 Infinite Canvas 的某个节点上，可选写入后立即开始生成。
 
+v3 也支持反过来：在画布点「让 DSH 写提示词」，把图片和要求发给 DSH，DSH 看图写好后自动写回画布目标节点。
+
 这个仓库装的是**两半**，缺一半链路就不通：
 
 ```
-DSH 侧插件（本仓库根目录 index.js）
-  内置邮筒 :8799        ◀──每 1.5 秒轮询──   画布侧「提示词桥」卡片（canvas-plugin/prompt-bridge.js）
-        ▲                                          │
-        └──── DSH 工具 canvas_prompt 投递           └── 写进你指定的节点，可选触发 run_generation
+DSH 侧插件（本仓库根目录 index.js）                画布侧「提示词桥」卡片（canvas-plugin/prompt-bridge.js）
+  内置邮筒 :8799   ◀──── POST /image-request ────  点「让 DSH 写提示词」：压缩预览图 + 要求 + requestId
+        │                                               ▲
+        ├── 唤醒一个活跃的 DSH 会话看图写提示词             │ 每 1.5 秒轮询 /queue
+        │                                               │
+        └── canvas_prompt 工具 POST /prompt ───────────┘ 写进目标节点，可选触发 run_generation
 ```
 
 - **DSH 侧**：`index.js`。它的 `apply()` 在 DSH 进程里起一个 HTTP 邮筒，监听 `0.0.0.0:8799`，并提供 `canvas_prompt` / `canvas_prompt_bridge` / `canvas_prompt_config` 三个工具。**不需要另起进程，不用改网关或启动器。**
-- **画布侧**：`canvas-plugin/prompt-bridge.js`。一个画布插件，轮询邮筒、写提示词、按需触发生成。
+- **画布侧**：`canvas-plugin/prompt-bridge.js`。一个画布插件，轮询邮筒、写提示词、按需触发生成，并在面板里提供「让 DSH 写提示词」的输入框和按钮。
 
 两半是**两套独立安装**，互不代劳：DSH 侧装一次全局通用；画布侧是静态文件，**哪个画布实例要用，就单独往那份目录放一份**。
 
-> ⚠️ 版本前提：内置邮筒是 **1.3.0** 才有的。1.2.x 只有客户端、没有 8799 服务端，装上去会出现「画布卡片一直未连接」。装之前先确认版本号。
+> ⚠️ 版本前提：看图写提示词需要 DSH 侧与画布侧都升级到 **v3.0.0（CONTRACT = 3）**。旧版只能发提示词；协议不一致时画布卡片会显示「协议不匹配」并停止取件。
 
 ---
 
@@ -126,13 +130,21 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
 
 4. 卡片每 1.5 秒取一次件。页面关着时提示词留在 DSH 队列里，重开页面会补写。
 
+5. **让 DSH 看图写提示词**（v3）：
+   - 在画布把图片连到目标节点的上游（或接到提示词桥卡片自己的上游；目标节点上游优先）。
+   - 点开提示词桥面板，在「让 DSH 写提示词」里填要求和风格，可选输出语言，点发送。
+   - 画布把图片缩成长边 1024 的 JPEG 预览，连同需求、目标节点、requestId POST 到 DSH 的 `/image-request`。
+   - DSH 把图片和要求作为一条用户消息追加到当前活跃会话（DSH 里的 agent 会真正看到图），并在消息里要求它写完后调用 `canvas_prompt`，带上 `target` 和 `requestId`。
+   - 发起请求的那张桥卡只认自己的 requestId，直接把提示词写回原目标节点，不按普通队列模式克隆新卡；等待中的 requestId 存在节点 metadata 里，刷新页面不丢。
+   - 前提：至少有一个 DSH 会话在线，且目标会话当前模型支持图片输入。有多个会话时默认选最近活跃的；可以在 DSH 插件配置里用 `targetSession` 固定会话 ID。
+
 ---
 
 ## 四、工具
 
 | 工具 | 作用 |
 |---|---|
-| `canvas_prompt` | 投递一条提示词。`prompt` 必填；`target` 可选（节点标题或 id），留空则用卡片里选的目标 |
+| `canvas_prompt` | 投递一条提示词。`prompt` 必填；`target` 可选（节点标题或 id），留空则用卡片里选的目标；回复画布图片请求时带 `requestId`，画布会把词写回发起请求的目标节点 |
 | `canvas_prompt_bridge` | `status` 看待处理条数，`clear` 清空队列 |
 | `canvas_prompt_config` | 读取邮筒端口，以及该填进画布卡片的地址 |
 
@@ -142,9 +154,10 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
 
 | 路由 | 说明 |
 |---|---|
-| `GET /health` | `{ok, pending}` |
-| `GET /queue` | `{ok, items[], nextId}`，**不删除**，取件靠 ack |
-| `POST /prompt` | `{text, target?}` → `{ok, item, pending}` |
+| `GET /health` | `{ok, contract, pending}` |
+| `GET /queue` | `{ok, contract, items[], nextId}`，**不删除**，取件靠 ack；回复可能带 `requestId` |
+| `POST /prompt` | `{text, target?, requestId?}` → `{ok, item, pending}` |
+| `POST /image-request` | `{requestId?, requirement?, language?, target?, images:[{mediaType,data,name?}]}` → `{ok, requestId, sessionId}`；画布 → DSH，会唤醒目标会话 |
 | `POST /ack` | `{ids:[...]}` 确认已写入，从队列删除 |
 | `POST /clear` | 清空队列 |
 
@@ -161,12 +174,27 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
 
 改端口后，画布卡片里的地址也要跟着改。
 
+`targetSession`（可选）固定画布图片请求投递到的 DSH 会话 ID；留空自动选最近活跃的会话（优先正在运行的顶级会话）。把 DSH 会话 ID 填在这里即可避免多个会话并存时选错：
+
+```yaml
+- id: canvas-prompt
+  name: "@local/dsh-canvas-prompt"
+  config:
+    bridgePort: 8799
+    targetSession: "你的会话 ID"
+```
+
 ## 七、限制
 
-- 邮筒绑 `0.0.0.0` 且**没有鉴权**。只在可信内网使用，不要映射到公网。
+- 邮筒绑 `0.0.0.0` 且**没有鉴权**。只在可信内网使用，不要映射到公网。新加的 `/image-request` 可以把图片注入一个活跃 DSH 会话，风险与 `/prompt` 相同，但影响更大。
 - 队列在内存里，最多 50 条，**DSH 重启即清空**。
+- `GET /queue` 里的图片回复按 `requestId` 路由到发起请求的桥卡；回复必须带 `requestId`，否则会被当作普通 DSH 提示词处理。
 - 画布侧写的是 `metadata.prompt`（文本节点写 `metadata.content`）；只有 image / video / audio / text 四类节点会触发 `run_generation`。
 - 卡片地址存在**画布项目**里（节点 metadata），换项目要重填；邮筒端口存在 **DSH profile** 里，两边是分开的。
+- 图片请求要求目标会话**当前模型支持图片输入**；没有活跃会话或模型不支持时接口直接返回错误，画布面板会显示。
+- `/image-request` 的图片会成为 DSH 的持久附件（按 DSH 的附件策略不会自动删除）；画布发的是缩到长边 1024 的 JPEG 预览，不是原图。
+- `targetSession` 留空且同时有多个活跃 DSH 会话时，会按「正在运行 > session seq 更大」选一个，可能选错；需要稳定指向时配置 `targetSession`。
+- 注入的消息会要求 agent 写完提示词后调用 `canvas_prompt` 回写；如果 agent 只聊天不调工具，画布不会收到词，等待中的 requestId 会留在桥卡 metadata 里。
 
 ## 许可
 
@@ -181,12 +209,13 @@ MIT
 | DSH 侧（Host） | `index.js` | `package.json` 的 version |
 | 画布侧 | `canvas-plugin/prompt-bridge.js` | 文件内的 `VERSION` |
 
-两边都写着同一个 `CONTRACT = 1`，它是两边唯一的协议约定：
+两边都写着同一个 `CONTRACT = 3`（当前版本 3.0.0），它是两边唯一的协议约定：
 
 ```
-GET  /queue  -> { ok, contract, items: [{ id, target, text, at }], nextId }
-POST /prompt -> { text, target }        // DSH -> 邮筒
-POST /ack    -> { ids: [number] }       // 画布 -> 邮筒
+GET  /queue         -> { ok, contract, items: [{ id, target, requestId?, text, at, image?, images? }], nextId }
+POST /prompt        -> { text, target?, requestId?, images? }   // DSH -> 邮筒
+POST /image-request -> { requestId?, requirement?, language?, target?, images:[{mediaType,data,name?}] } // 画布 -> DSH
+POST /ack           -> { ids: [number] }                        // 画布 -> 邮筒
 ```
 
 协议不一致时，画布侧**拒绝写入并显示「协议不匹配」**，不会静默写错数据。改协议时必须在同一次提交里同时改两边的 `CONTRACT`、保持版本号一致，并且删功能时两半都删干净。

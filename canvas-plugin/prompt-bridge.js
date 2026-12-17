@@ -7,10 +7,14 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "2.8.0";
+    const VERSION = "3.0.0";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
-    const CONTRACT = 2;
+    const CONTRACT = 3;
     const POLL_MS = 1500;
+    // 看图写提示词：最多发 10 张缩到长边 1024 的 JPEG 预览，原图仍留在画布。
+    const MAX_IMAGE_PREVIEWS = 10;
+    const IMAGE_PREVIEW_EDGE = 1024;
+    const IMAGE_PREVIEW_QUALITY = 0.86;
     // 克隆新卡时剔掉的字段：上一轮的运行结果与任务状态。
     // 留着会让新卡顶着旧图、旧任务 ID 和旧错误，看起来像没生效。
     const RESULT_KEYS = [
@@ -161,6 +165,149 @@ export default function (runtime) {
      * 参考图的卡片尺寸：按原始比例缩到 320 以内，取不到就退回方形占位。
      * 只影响卡片外观，不影响生成时的实际分辨率。
      */
+    /** 图片节点当前可用于识别的图片地址（优先 primaryImageId）。 */
+    function imageContentOf(node) {
+        const meta = node?.metadata || {};
+        const images = Array.isArray(meta.images) ? meta.images : [];
+        const primary = images.find((image) => image && image.id === meta.primaryImageId) || images[0];
+        return String((primary && primary.content) || meta.content || "").trim();
+    }
+
+    /**
+     * 发给 DSH 的参考图：优先目标节点上游的图片；目标没有上游图时，
+     * 退回这张桥卡自己上游的图片（方便直接把图片接在桥卡上）。
+     */
+    function promptSourceImages(ctx, target) {
+        const result = [];
+        const seen = new Set();
+        const add = (node) => {
+            if (!node || node.type !== "image" || seen.has(node.id)) return;
+            seen.add(node.id);
+            result.push(node);
+        };
+        if (target) for (const node of upstreamImages(ctx, target.id)) add(node);
+        if (!result.length) {
+            let upstream = [];
+            try {
+                upstream = ctx.getUpstream?.() || [];
+            } catch {
+                upstream = [];
+            }
+            for (const node of upstream) add(node);
+        }
+        return result;
+    }
+
+    async function imagePreviewOf(content) {
+        let blob;
+        try {
+            const response = await fetch(content, { cache: "force-cache" });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            blob = await response.blob();
+        } catch (error) {
+            throw new Error(`无法读取图片（${error?.message || error}）`);
+        }
+        let bitmap = null;
+        let image = null;
+        let objectUrl = "";
+        try {
+            if (typeof createImageBitmap === "function") {
+                try {
+                    bitmap = await createImageBitmap(blob);
+                } catch {
+                    bitmap = null;
+                }
+            }
+            let width;
+            let height;
+            if (bitmap) {
+                width = bitmap.width;
+                height = bitmap.height;
+            } else {
+                objectUrl = URL.createObjectURL(blob);
+                image = new Image();
+                await new Promise((resolve, reject) => {
+                    image.onload = resolve;
+                    image.onerror = () => reject(new Error("图片无法解码"));
+                    image.src = objectUrl;
+                });
+                width = image.naturalWidth || image.width;
+                height = image.naturalHeight || image.height;
+            }
+            if (!width || !height) throw new Error("图片尺寸无效");
+            const scale = Math.min(1, IMAGE_PREVIEW_EDGE / Math.max(width, height));
+            const targetWidth = Math.max(1, Math.round(width * scale));
+            const targetHeight = Math.max(1, Math.round(height * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("无法创建图片画布");
+            context.fillStyle = "#ffffff";
+            context.fillRect(0, 0, targetWidth, targetHeight);
+            context.drawImage(bitmap || image, 0, 0, targetWidth, targetHeight);
+            const dataUrl = canvas.toDataURL("image/jpeg", IMAGE_PREVIEW_QUALITY);
+            return { mediaType: "image/jpeg", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
+        } finally {
+            if (bitmap && typeof bitmap.close === "function") bitmap.close();
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+        }
+    }
+
+    async function prepareImagePreviews(nodes) {
+        const previews = [];
+        for (const node of nodes.slice(0, MAX_IMAGE_PREVIEWS)) {
+            const content = imageContentOf(node);
+            if (!content) throw new Error(`图片节点「${titleOf(node)}」还没有可发送的图片`);
+            const preview = await imagePreviewOf(content);
+            previews.push({ ...preview, name: `${String(titleOf(node) || "image").slice(0, 60)}.jpg` });
+        }
+        return previews;
+    }
+
+    async function postCanvasImageRequest(base, payload) {
+        const response = await fetch(`${base}/image-request`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const contentType = String(response.headers.get("content-type") || "");
+        let data = null;
+        if (contentType.includes("application/json")) {
+            try {
+                data = await response.json();
+            } catch {
+                data = null;
+            }
+        }
+        if (!data) {
+            if (response.ok && contentType.includes("text/html")) throw new Error("DSH 插件还没有图片接口，请把 DSH 侧 canvas-prompt 插件更新到 v3");
+            throw new Error(`DSH 返回 HTTP ${response.status}`);
+        }
+        if (!response.ok || data.ok === false) throw new Error(data.error || `DSH 返回 HTTP ${response.status}`);
+        return data;
+    }
+
+    async function checkBridgeContract(base) {
+        let response;
+        try {
+            response = await fetch(`${base}/health`, { cache: "no-store" });
+        } catch {
+            throw new Error(`连不上 DSH 邮筒：${base}`);
+        }
+        if (!response.ok) throw new Error(`DSH 邮筒不可达（HTTP ${response.status}）`);
+        let data = null;
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+        if (!data || Number(data.contract) !== CONTRACT) {
+            throw new Error(`DSH 邮筒协议不匹配：需要 v${CONTRACT}，收到 ${data ? data.contract : "未知"}。请把 DSH 侧 canvas-prompt 插件更新到 v${VERSION}`);
+        }
+        return data;
+    }
+
     function imageSizeOf(url, fallback = { width: 320, height: 320 }) {
         return new Promise((resolve) => {
             let settled = false;
@@ -376,6 +523,7 @@ export default function (runtime) {
         const bridgeBase = baseOf(ctx.node);
         const target = linkedTarget(ctx);
         const autoRun = meta.bridgeAutoRun !== false;
+        const imagePending = Object.keys(meta.bridgeImageRequests || {}).length;
 
         useEffect(() => {
             let busy = false;
@@ -417,6 +565,8 @@ export default function (runtime) {
                     // metadata.bridgeQueue 设为 "stack" 可退回旧行为（全部写同一张卡，后一条覆盖前一条）。
                     const clonePerItem = selfMeta.bridgeQueue !== "stack";
                     let alreadySeeded = selfMeta.bridgeFirstDone === true;
+                    const pendingImageRequests = { ...(selfMeta.bridgeImageRequests || {}) };
+                    let pendingImagesChanged = false;
                     const done = [];
                     const summary = [];
                     let handled = 0;
@@ -428,10 +578,19 @@ export default function (runtime) {
                     const graphNodes = current.getNodes?.() || [];
 
                     for (const item of items) {
-                        // 目标：消息显式指定 > 画布连线
-                        const match = (item.target ? pickByHint(all, item.target) : null) || linked || linkedTarget(current);
+                        const requestId = typeof item.requestId === "string" ? item.requestId.trim() : "";
+                        // 带 requestId 的回复只由发起这次看图请求的桥卡处理；其他卡不能 ack，留给发起卡。
+                        if (requestId && !Object.prototype.hasOwnProperty.call(pendingImageRequests, requestId)) continue;
+                        const pendingRequest = requestId ? pendingImageRequests[requestId] : null;
+                        const pendingTarget = pendingRequest?.targetId ? all.find((node) => node.id === pendingRequest.targetId) : null;
+                        // 目标：看图请求记录的目标 > 消息显式指定 > 画布连线
+                        const match = pendingTarget || (item.target ? pickByHint(all, item.target) : null) || linked || linkedTarget(current);
                         const text = String(item.text || "").trim();
                         if (!match || !text) {
+                            if (requestId && pendingImageRequests[requestId]) {
+                                delete pendingImageRequests[requestId];
+                                pendingImagesChanged = true;
+                            }
                             await fetch(`${base}/ack`, {
                                 method: "POST",
                                 headers: { "content-type": "application/json" },
@@ -443,9 +602,10 @@ export default function (runtime) {
                         }
 
                         const mode = shouldRun ? generationModeOf(match) : "";
+                        // 看图请求的回复直接写回原目标节点，不按队列模式克隆新卡。
                         // 连线卡只吃第一条（bridgeFirstDone 标记）；之后每一条各建一张新卡，
                         // 分几次投递也一样，判定只看连线卡用没用过。
-                        const reuse = !clonePerItem || !alreadySeeded;
+                        const reuse = Boolean(requestId) || !clonePerItem || !alreadySeeded;
                         let ops;
 
                         // v2：参考图落到图片卡上，再连到目标卡。图片卡 content 直接放 URL，
@@ -545,7 +705,15 @@ export default function (runtime) {
                             headers: { "content-type": "application/json" },
                             body: JSON.stringify({ ids: [item.id] }),
                         }).catch(() => undefined);
+                        if (requestId && pendingImageRequests[requestId]) {
+                            delete pendingImageRequests[requestId];
+                            pendingImagesChanged = true;
+                        }
                         summary.push(`#${item.id} ${reuse ? "写原卡" : "新建卡"}${mode ? " · 已排队生成" : ""}`);
+                    }
+
+                    if (pendingImagesChanged) {
+                        current.applyOps([{ type: "update_node", id: current.node.id, metadata: { bridgeImageRequests: pendingImageRequests } }]);
                     }
 
                     if (summary.length) {
@@ -611,6 +779,7 @@ export default function (runtime) {
                     ),
                 ),
                 pending > 0 ? h(Badge, { color: WARN, bg: tint(palette, "warnSoft") }, `${pending} 待取`) : null,
+                imagePending > 0 ? h(Badge, { color: ACCENT, bg: tint(palette, "accSoft") }, `看图 ${imagePending}`) : null,
             ),
 
             // ② 目标（连线）
@@ -712,11 +881,20 @@ export default function (runtime) {
         const [draftBase, setDraftBase] = useState("");
         const [queue, setQueue] = useState([]);
         const [confirming, setConfirming] = useState(false);
+        const [requirement, setRequirement] = useState(() => String((ctx.node?.metadata || {}).bridgeRequirement || ""));
+        const [language, setLanguage] = useState(() => {
+            const value = (ctx.node?.metadata || {}).bridgeLanguage;
+            return value === "zh" || value === "en" || value === "ja" ? value : "";
+        });
+        const [sendingImage, setSendingImage] = useState(false);
+        const sendingImageRef = useRef(false);
 
         const meta = ctx.node?.metadata || {};
         const autoRun = meta.bridgeAutoRun !== false;
         const target = linkedTarget(ctx);
         const bridgeBase = baseOf(ctx.node);
+        const sourceImages = promptSourceImages(ctx, target);
+        const imagePending = Object.keys(meta.bridgeImageRequests || {}).length;
         const clones = (ctx.getNodes() || [])
             .filter((node) => String(node.id).startsWith("bridge-"))
             .map((node) => node.id);
@@ -744,6 +922,85 @@ export default function (runtime) {
         useEffect(() => {
             setDraftBase(String((ctx.node?.metadata || {}).bridgeBase || ""));
         }, [ctx.node?.id, ctx.node?.metadata?.bridgeBase]);
+
+        useEffect(() => {
+            setRequirement(String((ctx.node?.metadata || {}).bridgeRequirement || ""));
+            const value = (ctx.node?.metadata || {}).bridgeLanguage;
+            setLanguage(value === "zh" || value === "en" || value === "ja" ? value : "");
+        }, [ctx.node?.id]);
+
+        const persistRequirement = () => {
+            const value = requirement.trim();
+            if (value === String((ctx.node?.metadata || {}).bridgeRequirement || "")) return;
+            ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeRequirement: value } }]);
+        };
+
+        const changeLanguage = (value) => {
+            setLanguage(value);
+            ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeLanguage: value } }]);
+        };
+
+        const sendImageRequest = async () => {
+            if (sendingImageRef.current) return;
+            if (!target) {
+                setStatus("先把这张卡连到目标节点");
+                return;
+            }
+            const images = promptSourceImages(ctx, target);
+            if (!images.length) {
+                setStatus("目标节点或这张卡上游还没有图片");
+                return;
+            }
+            sendingImageRef.current = true;
+            setSendingImage(true);
+            setStatus("正在准备图片…");
+            try {
+                await checkBridgeContract(bridgeBase);
+                const previews = await prepareImagePreviews(images);
+                const requestId = `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                const currentMeta = (ctx.getNode?.(ctx.node.id) || ctx.node)?.metadata || {};
+                const pending = { ...(currentMeta.bridgeImageRequests || {}) };
+                pending[requestId] = {
+                    targetId: target.id,
+                    at: Date.now(),
+                    requirement: requirement.trim(),
+                    language,
+                    images: previews.length,
+                };
+                ctx.applyOps([
+                    {
+                        type: "update_node",
+                        id: ctx.node.id,
+                        metadata: {
+                            bridgeRequirement: requirement.trim(),
+                            bridgeLanguage: language,
+                            bridgeImageRequests: pending,
+                        },
+                    },
+                ]);
+                try {
+                    await postCanvasImageRequest(bridgeBase, {
+                        requestId,
+                        requirement: requirement.trim(),
+                        language,
+                        target: target.id,
+                        images: previews,
+                    });
+                    setStatus(`已发送 ${previews.length} 张图给 DSH，等它写回提示词…`);
+                } catch (error) {
+                    const latest = (ctx.getNode?.(ctx.node.id) || ctx.node)?.metadata || {};
+                    const remaining = { ...(latest.bridgeImageRequests || {}) };
+                    delete remaining[requestId];
+                    ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeImageRequests: remaining } }]);
+                    throw error;
+                }
+            } catch (error) {
+                setStatus(`发送失败：${String(error?.message || error)}`);
+            } finally {
+                sendingImageRef.current = false;
+                setSendingImage(false);
+            }
+        };
 
         const row = { display: "flex", alignItems: "center", gap: 8, width: "100%", minWidth: 0 };
         const inputStyle = {
@@ -868,6 +1125,88 @@ export default function (runtime) {
                     h("span", { style: { fontWeight: 500 } }, "自动生成"),
                     h("span", { style: { color: palette.node.faint, fontSize: 10 } }, autoRun ? "写入完成立即开跑" : "只改提示词，你自己点生成"),
                 ),
+            ),
+
+            // 让 DSH 看图写提示词
+            h(
+                Section,
+                {
+                    palette,
+                    label: "让 DSH 写提示词",
+                    hint: sourceImages.length
+                        ? `${Math.min(sourceImages.length, MAX_IMAGE_PREVIEWS)} 张参考图`
+                        : "没有参考图",
+                },
+                h("textarea", {
+                    value: requirement,
+                    rows: 3,
+                    "data-bridge-image-requirement": "true",
+                    placeholder: "这次的要求 / 风格，例如：日系电影感、暖色逆光，保留服装和发型…",
+                    onChange: (event) => setRequirement(event.target.value),
+                    onBlur: persistRequirement,
+                    style: {
+                        ...inputStyle,
+                        height: "auto",
+                        minHeight: 62,
+                        padding: "6px 9px",
+                        fontFamily: 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+                        lineHeight: 1.45,
+                        resize: "vertical",
+                    },
+                }),
+                h(
+                    "div",
+                    { style: row },
+                    h(
+                        "select",
+                        {
+                            value: language,
+                            "data-bridge-image-language": "true",
+                            onChange: (event) => changeLanguage(event.target.value),
+                            style: { ...inputStyle, flex: "0 0 110px", height: 30, fontFamily: "inherit" },
+                        },
+                        h("option", { value: "" }, "跟随要求"),
+                        h("option", { value: "zh" }, "中文"),
+                        h("option", { value: "en" }, "English"),
+                        h("option", { value: "ja" }, "日本語"),
+                    ),
+                    h(
+                        "button",
+                        {
+                            type: "button",
+                            "data-bridge-image-send": "true",
+                            disabled: sendingImage || !target || !sourceImages.length,
+                            onClick: () => void sendImageRequest(),
+                            style: {
+                                flex: "1 1 auto",
+                                height: 30,
+                                padding: "0 12px",
+                                borderRadius: 7,
+                                border: `1px solid ${ACCENT}`,
+                                background: ACCENT,
+                                color: "#fff",
+                                fontSize: 12,
+                                fontWeight: 600,
+                                cursor: sendingImage || !target || !sourceImages.length ? "not-allowed" : "pointer",
+                                opacity: sendingImage || !target || !sourceImages.length ? 0.5 : 1,
+                                whiteSpace: "nowrap",
+                            },
+                        },
+                        sendingImage ? "正在准备图片…" : "让 DSH 写提示词",
+                    ),
+                ),
+                h(
+                    "div",
+                    { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
+                    !target
+                        ? "先把这张卡连到目标节点，DSH 才能把提示词写回去。"
+                        : sourceImages.length
+                          ? "图片优先取目标节点上游；目标没有连图时取这张卡上游的图片。最多取 10 张，发压缩预览，原图留在画布。"
+                          : "先在画布把图片连到目标节点（或接到这张卡），再点发送。",
+                ),
+                imagePending
+                    ? h("div", { style: { fontSize: 10, color: ACCENT, lineHeight: 1.45 } }, `等待 DSH 写回：${imagePending} 个请求`)
+                    : null,
             ),
 
             // 队列
