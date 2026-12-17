@@ -164,7 +164,7 @@ export default function (runtime) {
         for (const connection of connections) {
             if (connection.toNodeId !== nodeId || connection.role === "lineage") continue;
             const source = ctx.getNode?.(connection.fromNodeId);
-            if (source && source.type === "image" && !seen.has(source.id)) {
+            if (isImageSource(source) && !seen.has(source.id)) {
                 seen.add(source.id);
                 sources.push(source);
             }
@@ -172,12 +172,24 @@ export default function (runtime) {
         return sources;
     }
 
+    /** 图库等插件节点把当前确认的图片放在 metadata.selectedImage；有它也能当图片输入。 */
+    function selectedImageUrlOf(node) {
+        const selected = node?.metadata?.selectedImage;
+        return selected && typeof selected === "object" && selected.url ? String(selected.url).trim() : "";
+    }
+
+    function isImageSource(node) {
+        return Boolean(node) && (node.type === "image" || Boolean(selectedImageUrlOf(node)));
+    }
+
     /**
      * 参考图的卡片尺寸：按原始比例缩到 320 以内，取不到就退回方形占位。
      * 只影响卡片外观，不影响生成时的实际分辨率。
      */
-    /** 图片节点当前可用于识别的图片地址（优先 primaryImageId）。 */
+    /** 图片节点当前可用于识别的图片地址（优先 primaryImageId）；图库节点用确认的 selectedImage。 */
     function imageContentOf(node) {
+        const selectedUrl = selectedImageUrlOf(node);
+        if (selectedUrl) return selectedUrl;
         const meta = node?.metadata || {};
         const images = Array.isArray(meta.images) ? meta.images : [];
         const primary = images.find((image) => image && image.id === meta.primaryImageId) || images[0];
@@ -192,7 +204,7 @@ export default function (runtime) {
         const result = [];
         const seen = new Set();
         const add = (node) => {
-            if (!node || node.type !== "image" || seen.has(node.id)) return;
+            if (!isImageSource(node) || seen.has(node.id)) return;
             seen.add(node.id);
             result.push(node);
         };

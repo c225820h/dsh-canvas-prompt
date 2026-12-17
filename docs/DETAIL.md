@@ -36,7 +36,7 @@ DSH 插件（index.js）
 - **JSON 回写**：DSH 返回可解析的 `rewritten_prompt` JSON 时，画布只把 `rewritten_prompt` 写进目标节点；`wh_ratio` 设置 Qwen 编辑的 `params.editCanvasRatio` / `editCanvasSize`，`ratio_follow` 的 `<image1>` 用「跟随首图」，`<imageN>` 按第 N 张参考图比例计算尺寸。解析不到 JSON 或字段缺失时按普通文本写回。
 - **队列 / 克隆卡 / 连接测试**：和旧版一样。
 
-发给 DSH 的参考图取目标节点上游的图片节点；目标节点没有上游图片时取这张桥卡自己上游的图片。图片先缩成长边 1024 的 JPEG 预览，最多 10 张。原图留在画布。
+发给 DSH 的参考图取目标节点上游的图片节点或图库节点（PoseAtlas / SMB 图库里「确认使用」后写入 `metadata.selectedImage` 的图）；目标节点没有上游图片时取这张桥卡自己上游的图片。图片先缩成长边 1024 的 JPEG 预览，最多 10 张。原图留在画布。
 
 ## 图片请求的处理
 
