@@ -11,6 +11,8 @@ export default function (runtime) {
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 3;
     const POLL_MS = 1500;
+    /** 看图请求等待上限：超时后自动从节点上清除，避免 DSH 会话被删后一直卡在等待中。 */
+    const IMAGE_REQUEST_TTL_MS = 5 * 60 * 1000;
     // 看图写提示词：最多发 10 张缩到长边 1024 的 JPEG 预览，原图仍留在画布。
     const MAX_IMAGE_PREVIEWS = 10;
     const IMAGE_PREVIEW_EDGE = 1024;
@@ -610,6 +612,21 @@ export default function (runtime) {
     // 每个桥节点一条记录，卸载只清 UI 回调，tick 留着跑；节点真被删了才移除。
     const drivers = new Map();
     let driverLoop = null;
+    // 超时/取消的 requestId 记在这里：如果 DSH 之后才回写，桥卡只确认队列项，不再写进节点。
+    const expiredRequestIds = new Set();
+
+    function pruneExpiredImageRequests(pending, now = Date.now()) {
+        const removed = [];
+        for (const [requestId, request] of Object.entries(pending || {})) {
+            const at = Number(request && request.at);
+            if (!(at > 0) || now - at > IMAGE_REQUEST_TTL_MS) {
+                removed.push(requestId);
+                delete pending[requestId];
+                expiredRequestIds.add(requestId);
+            }
+        }
+        return removed;
+    }
 
     function ensureDriverLoop() {
         if (driverLoop) return;
@@ -685,19 +702,27 @@ export default function (runtime) {
                     ui("connected", true);
                     ui("pending", items.length);
                     ui("queue", items.slice(0, 8));
+
+                    const selfMeta = current.node?.metadata || {};
+                    // 先清理超时的看图请求，即使 DSH 队列为空也要执行。
+                    const pendingImageRequests = { ...(selfMeta.bridgeImageRequests || {}) };
+                    let pendingImagesChanged = false;
+                    const expired = pruneExpiredImageRequests(pendingImageRequests);
+                    if (expired.length) {
+                        pendingImagesChanged = true;
+                        current.applyOps([{ type: "update_node", id: current.node.id, metadata: { bridgeImageRequests: pendingImageRequests } }]);
+                        ui("last", `已清除 ${expired.length} 个超时等待`);
+                    }
                     if (!items.length) return;
 
                     const all = (current.getNodes?.() || []).filter(supportsWrite);
                     const linked = linkedTarget(current);
-                    const selfMeta = current.node?.metadata || {};
                     const shouldRun = selfMeta.bridgeAutoRun !== false;
                     // 队列模式：第一条写进连线指向的那张卡，第二条起各自新建一张卡并各自触发生成。
                     // 这样连好的生成卡不会白等着不用，也不会被后续几条轮流覆盖。
                     // metadata.bridgeQueue 设为 "stack" 可退回旧行为（全部写同一张卡，后一条覆盖前一条）。
                     const clonePerItem = selfMeta.bridgeQueue !== "stack";
                     let alreadySeeded = selfMeta.bridgeFirstDone === true;
-                    const pendingImageRequests = { ...(selfMeta.bridgeImageRequests || {}) };
-                    let pendingImagesChanged = false;
                     const done = [];
                     const summary = [];
                     let handled = 0;
@@ -710,6 +735,18 @@ export default function (runtime) {
 
                     for (const item of items) {
                         const requestId = typeof item.requestId === "string" ? item.requestId.trim() : "";
+                        if (requestId && expiredRequestIds.has(requestId)) {
+                            // 请求已超时或在面板里被取消，DSH 晚到的回写只确认队列项，不再写节点。
+                            expiredRequestIds.delete(requestId);
+                            await fetch(`${base}/ack`, {
+                                method: "POST",
+                                headers: { "content-type": "application/json" },
+                                body: JSON.stringify({ ids: [item.id] }),
+                            }).catch(() => undefined);
+                            done.push(item.id);
+                            summary.push(`#${item.id} 已忽略（等待已取消或超时）`);
+                            continue;
+                        }
                         // 带 requestId 的回复只由发起这次看图请求的桥卡处理；其他卡不能 ack，留给发起卡。
                         if (requestId && !Object.prototype.hasOwnProperty.call(pendingImageRequests, requestId)) continue;
                         const pendingRequest = requestId ? pendingImageRequests[requestId] : null;
@@ -1092,6 +1129,14 @@ export default function (runtime) {
             ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeSystemPrompt: DEFAULT_SYSTEM_PROMPT } }]);
         };
 
+        const cancelImageRequests = () => {
+            const current = (ctx.getNode?.(ctx.node.id) || ctx.node)?.metadata || {};
+            const requests = current.bridgeImageRequests || {};
+            for (const requestId of Object.keys(requests)) expiredRequestIds.add(requestId);
+            ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeImageRequests: {} } }]);
+            setStatus("已取消等待，可以重新发送");
+        };
+
         const sendImageRequest = async () => {
             if (sendingImageRef.current) return;
             if (!target) {
@@ -1140,7 +1185,7 @@ export default function (runtime) {
                         target: target.id,
                         images: previews.map(({ mediaType, data, name }) => ({ mediaType, data, name })),
                     });
-                    setStatus(`已发送 ${previews.length} 张图给 DSH，等它写回提示词…`);
+                    setStatus(`已发送 ${previews.length} 张图给 DSH`);
                 } catch (error) {
                     const latest = (ctx.getNode?.(ctx.node.id) || ctx.node)?.metadata || {};
                     const remaining = { ...(latest.bridgeImageRequests || {}) };
@@ -1359,7 +1404,20 @@ export default function (runtime) {
                           : "先在画布把图片连到目标节点（或接到这张卡），再点发送。",
                 ),
                 imagePending
-                    ? h("div", { style: { fontSize: 10, color: ACCENT, lineHeight: 1.45 } }, `等待 DSH 写回：${imagePending} 个请求`)
+                    ? h(
+                          "div",
+                          { style: { ...row, flexWrap: "wrap", fontSize: 10, color: ACCENT, lineHeight: 1.45 } },
+                          h("span", { style: { flex: "1 1 auto", minWidth: 0 } }, `等待 DSH 写回：${imagePending} 个请求（5 分钟无回写会自动清除）`),
+                          h(
+                              Button,
+                              {
+                                  size: "small",
+                                  "data-bridge-cancel-image-requests": "true",
+                                  onClick: cancelImageRequests,
+                              },
+                              "取消等待",
+                          ),
+                      )
                     : null,
             ),
 

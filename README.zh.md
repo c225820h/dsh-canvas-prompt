@@ -139,6 +139,7 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
    - 前提：至少有一个 DSH 会话在线，且目标会话当前模型支持图片输入。有多个会话时默认选最近活跃的；可以在 DSH 插件配置里用 `targetSession` 固定会话 ID。
    - 面板里还有「系统提示词」输入框，默认是 Qwen-Image 2.1 提示词改写规范（要求只输出 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON）。它随本次请求并入 `requirement` 发给 DSH，不需要修改或重启 DSH 侧。
    - 如果 DSH 把这种 JSON 写回，画布只取 `rewritten_prompt` 写进目标节点；`wh_ratio` 映射到 Qwen 编辑画布的 `params.editCanvasRatio` / `params.editCanvasSize`，`ratio_follow` 的 `<image1>` 对应「跟随首图」，`<imageN>` 按第 N 张参考图的比例计算输出尺寸。解析不到 JSON 时按普通文本写回。
+   - 等待超过 5 分钟会自动从节点上清除；面板有「取消等待」按钮，DSH 会话被删或一直不回写时可以立即解除。清除/取消后即使 DSH 晚到回写，画布也只确认队列、不再写节点。
    - 系统提示词会一起算进 DSH 侧 4000 字的 `requirement` 上限；默认规范加普通需求约 1,100 字，够用；改得很长时留意可能被截断。
 
 ---

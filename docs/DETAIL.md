@@ -43,7 +43,7 @@ DSH 插件（index.js）
 1. 画布 `POST /image-request`，带 `requestId`、`requirement`、`language`、`target` 和图片预览。
 2. DSH 插件选一个活跃会话（可用 `targetSession` 固定），把图片和一段清晰的指令作为一条用户消息 `followup` 给它。
 3. 指令要求 agent 写完后必须调用 `canvas_prompt`，带上目标节点和同一个 `requestId`。
-4. 画布侧只让发起请求的那张桥卡处理这个 `requestId`，强制写回原目标节点，不按普通队列模式克隆新卡。等待中的 requestId 记录在节点 metadata 里，刷新不丢。
+4. 画布侧只让发起请求的那张桥卡处理这个 `requestId`，强制写回原目标节点，不按普通队列模式克隆新卡。等待中的 requestId 记录在节点 metadata 里，刷新不丢；超过 5 分钟自动清除，面板也可点「取消等待」。被清除/取消的 requestId 之后若收到晚到回写，只确认 DSH 队列项，不再写节点。
 
 ## 配置
 
