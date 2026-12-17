@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "3.2.0";
+    const VERSION = "3.2.1";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 3;
     const POLL_MS = 1500;
@@ -272,7 +272,7 @@ export default function (runtime) {
             context.fillRect(0, 0, targetWidth, targetHeight);
             context.drawImage(bitmap || image, 0, 0, targetWidth, targetHeight);
             const dataUrl = canvas.toDataURL("image/jpeg", IMAGE_PREVIEW_QUALITY);
-            return { mediaType: "image/jpeg", data: dataUrl.slice(dataUrl.indexOf(",") + 1), width, height };
+            return { mediaType: "image/jpeg", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
         } finally {
             if (bitmap && typeof bitmap.close === "function") bitmap.close();
             if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -335,67 +335,7 @@ export default function (runtime) {
             if (start >= 0 && end > start) data = tryParse(raw.slice(start, end + 1));
         }
         if (!data || typeof data.rewritten_prompt !== "string" || !data.rewritten_prompt.trim()) return null;
-        return {
-            prompt: data.rewritten_prompt.trim(),
-            whRatio: String(data.wh_ratio ?? "").trim(),
-            ratioFollow: String(data.ratio_follow ?? "").trim(),
-        };
-    }
-
-    /** 与画布 Qwen Image 2.1 编辑设置里的 qwenCanvasSize 一致。 */
-    function qwenCanvasSize(resolution, ratio) {
-        const value = Number(resolution);
-        const area = value > 0 ? value : 1024;
-        const [width, height] = String(ratio).split(":").map(Number);
-        if (!width || !height) return "";
-        const snap = (number) => Math.max(256, Math.round(number / 32) * 32);
-        return `${snap(Math.sqrt(area * area * (width / height)))}x${snap(Math.sqrt(area * area * (height / width)))}`;
-    }
-
-    function normalizeRatioValue(value) {
-        const raw = String(value || "").trim().replace(/：/g, ":").replace(/[xX×]/g, ":");
-        const match = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(raw);
-        if (!match) return "";
-        const width = Number(match[1]);
-        const height = Number(match[2]);
-        if (!(width > 0 && height > 0)) return "";
-        return `${match[1]}:${match[2]}`;
-    }
-
-    function ratioFromDimensions(width, height) {
-        let w = Math.round(Number(width));
-        let h = Math.round(Number(height));
-        if (!(w > 0 && h > 0)) return "";
-        const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-        const divisor = gcd(w, h);
-        w /= divisor;
-        h /= divisor;
-        return `${w}:${h}`;
-    }
-
-    /**
-     * 把 wh_ratio / ratio_follow 落到目标图片节点的 Qwen 编辑参数：
-     *   wh_ratio -> params.editCanvasRatio + editCanvasSize
-     *   ratio_follow <image1> -> 跟随首图（auto）
-     *   ratio_follow <imageN> -> 用本次发送的第 N 张图的宽高比设置输出尺寸
-     */
-    function structuredImageResultParams(target, result, pending) {
-        if (!target || generationModeOf(target) !== "image") return null;
-        const current = target.metadata?.params && typeof target.metadata.params === "object" ? { ...target.metadata.params } : {};
-        const resolution = Number(current.resolution) > 0 ? Number(current.resolution) : 1024;
-        const ratio = normalizeRatioValue(result.whRatio);
-        if (ratio) {
-            return { ...current, editCanvasRatio: ratio, editCanvasSize: qwenCanvasSize(resolution, ratio) };
-        }
-        const followMatch = /^(?:<\s*)?image\s*(\d+)(?:\s*>)?$/i.exec(String(result.ratioFollow || "").trim());
-        if (!followMatch) return null;
-        const index = Number(followMatch[1]);
-        if (!(index > 0)) return null;
-        if (index === 1) return { ...current, editCanvasRatio: "auto", editCanvasSize: "" };
-        const size = Array.isArray(pending?.imageSizes) ? pending.imageSizes[index - 1] : null;
-        const imageRatio = size ? ratioFromDimensions(size.width, size.height) : "";
-        if (!imageRatio) return null;
-        return { ...current, editCanvasRatio: imageRatio, editCanvasSize: qwenCanvasSize(resolution, imageRatio) };
+        return { prompt: data.rewritten_prompt.trim() };
     }
 
     async function postCanvasImageRequest(base, payload) {
@@ -828,12 +768,7 @@ export default function (runtime) {
                         }
 
                         if (reuse) {
-                            const metadataPatch = { ...patchFor(match, promptText) };
-                            if (structured) {
-                                const params = structuredImageResultParams(match, structured, pendingRequest);
-                                if (params) metadataPatch.params = params;
-                            }
-                            ops = [{ type: "update_node", id: match.id, metadata: metadataPatch }];
+                            ops = [{ type: "update_node", id: match.id, metadata: patchFor(match, promptText) }];
                             if (mode) ops.push({ type: "run_generation", nodeId: match.id, mode });
                         } else {
                             spawned += 1;
@@ -1163,7 +1098,6 @@ export default function (runtime) {
                     requirement: requirement.trim(),
                     language,
                     images: previews.length,
-                    imageSizes: previews.map((preview) => ({ width: preview.width, height: preview.height })),
                 };
                 ctx.applyOps([
                     {
@@ -1455,7 +1389,7 @@ export default function (runtime) {
                 h(
                     "div",
                     { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
-                    "会随图片请求一起发给 DSH。若 DSH 返回 rewritten_prompt / wh_ratio / ratio_follow 的 JSON，画布写回 rewritten_prompt，并按 wh_ratio / ratio_follow 设置 Qwen 编辑画布比例。",
+                    "会随图片请求一起发给 DSH。若 DSH 返回含 rewritten_prompt 的 JSON，画布只写回 rewritten_prompt；不会修改目标节点的分辨率和比例。",
                 ),
             ),
 
