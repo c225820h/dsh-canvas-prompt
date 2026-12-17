@@ -52,7 +52,7 @@ const MAX_IMAGES = 40
 const MAX_IMAGES_PER_ITEM = 10
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_IMAGE_REQUEST_BYTES = 24 * 1024 * 1024
-const MAX_REQUIREMENT_CHARS = 4000
+const MAX_REQUIREMENT_CHARS = 12000
 const MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',

@@ -142,7 +142,7 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
    - 面板里还有「系统提示词」输入框，默认是 Qwen-Image 2.1 提示词改写规范（要求只输出 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON）。它随本次请求并入 `requirement` 发给 DSH，不需要修改或重启 DSH 侧。
    - 如果 DSH 把这种 JSON 写回，画布只取 `rewritten_prompt` 写进目标节点；`wh_ratio`、`ratio_follow` 目前只在 JSON 里保留，画布不会修改目标节点的分辨率和比例。解析不到 JSON 时按普通文本写回。
    - 等待超过 5 分钟会自动从节点上清除；面板有「取消等待」按钮，DSH 会话被删或一直不回写时可以立即解除。清除/取消后即使 DSH 晚到回写，画布也只确认队列、不再写节点。
-   - 系统提示词会一起算进 DSH 侧 4000 字的 `requirement` 上限；默认规范加普通需求约 1,100 字，够用；改得很长时留意可能被截断。
+   - 系统提示词会一起算进 DSH 侧 12000 字的 `requirement` 上限；默认规范加普通需求约 1,100 字，够用；改得很长时留意可能被截断。
 
 ---
 
