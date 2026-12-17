@@ -20,7 +20,7 @@ DSH 侧插件（本仓库根目录 index.js）                画布侧「提示
 
 两半是**两套独立安装**，互不代劳：DSH 侧装一次全局通用；画布侧是静态文件，**哪个画布实例要用，就单独往那份目录放一份**。
 
-> ⚠️ 版本前提：看图写提示词需要 DSH 侧与画布侧都升级到 **v3.1.0（CONTRACT = 3）**。旧版只能发提示词；协议不一致时画布卡片会显示「协议不匹配」并停止取件。
+> ⚠️ 版本前提：看图写提示词需要 DSH 侧与画布侧都升级到 **v3.2.0（CONTRACT = 3）**。旧版只能发提示词；协议不一致时画布卡片会显示「协议不匹配」并停止取件。
 
 ---
 
@@ -138,6 +138,7 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
    - 发起请求的那张桥卡只认自己的 requestId，直接把提示词写回原目标节点，不按普通队列模式克隆新卡；等待中的 requestId 存在节点 metadata 里，刷新页面不丢。
    - 前提：至少有一个可用的 DSH 会话在线，且目标会话当前模型支持图片输入。有多个会话时默认选最近活跃的；可以在 DSH 插件配置里用 `targetSession` 固定会话 ID。
    - 自动选会话会跳过 DSH 里「已删除 / 归档」的会话。DSH 的删除实际是归档：会话的 Agent 可能还在列表里，但它的新消息会被 DSH 拦截，不会处理，也不会回写。若只剩已删除/归档的会话，发送会直接报错，请先在 DSH 打开一个新会话或恢复原会话。
+   - 插件运行期间会监听 DSH 的 `agent/created` 事件，记住最近新开的顶层会话，并优先把请求投递到它；没有这种记录时才回退到「正在运行 > session seq 更大」的旧规则。Host 侧拿不到你在 DSH 界面里当前选中的会话；如果只是切换一个早已打开的旧会话，请用 `targetSession` 固定。
    - 面板里还有「系统提示词」输入框，默认是 Qwen-Image 2.1 提示词改写规范（要求只输出 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON）。它随本次请求并入 `requirement` 发给 DSH，不需要修改或重启 DSH 侧。
    - 如果 DSH 把这种 JSON 写回，画布只取 `rewritten_prompt` 写进目标节点；`wh_ratio` 映射到 Qwen 编辑画布的 `params.editCanvasRatio` / `params.editCanvasSize`，`ratio_follow` 的 `<image1>` 对应「跟随首图」，`<imageN>` 按第 N 张参考图的比例计算输出尺寸。解析不到 JSON 时按普通文本写回。
    - 等待超过 5 分钟会自动从节点上清除；面板有「取消等待」按钮，DSH 会话被删或一直不回写时可以立即解除。清除/取消后即使 DSH 晚到回写，画布也只确认队列、不再写节点。
@@ -179,7 +180,7 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
 
 改端口后，画布卡片里的地址也要跟着改。
 
-`targetSession`（可选）固定画布图片请求投递到的 DSH 会话 ID；留空自动选最近活跃的会话（优先正在运行的顶级会话）。把 DSH 会话 ID 填在这里即可避免多个会话并存时选错：
+`targetSession`（可选）固定画布图片请求投递到的 DSH 会话 ID；留空时优先最近新开的顶层会话，没有新开记录时再按「正在运行 > session seq 更大」选。把 DSH 会话 ID 填在这里即可避免多个会话并存或切换旧会话时选错：
 
 ```yaml
 - id: canvas-prompt
@@ -198,7 +199,7 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
 - 卡片地址存在**画布项目**里（节点 metadata），换项目要重填；邮筒端口存在 **DSH profile** 里，两边是分开的。
 - 图片请求要求目标会话**当前模型支持图片输入**；没有活跃会话或模型不支持时接口直接返回错误，画布面板会显示。
 - `/image-request` 的图片会成为 DSH 的持久附件（按 DSH 的附件策略不会自动删除）；画布发的是缩到长边 1024 的 JPEG 预览，不是原图。
-- `targetSession` 留空且同时有多个活跃 DSH 会话时，会按「正在运行 > session seq 更大」选一个，可能选错；需要稳定指向时配置 `targetSession`。
+- `targetSession` 留空且同时有多个活跃 DSH 会话时，会优先用最近新开的；没有新开记录时按「正在运行 > session seq 更大」选一个。Host 侧看不到 DSH 界面当前焦点，切换已打开的旧会话后可能仍指向另一个，需要稳定指向时配置 `targetSession`。
 - 注入的消息会要求 agent 写完提示词后调用 `canvas_prompt` 回写；如果 agent 只聊天不调工具，画布不会收到词，等待中的 requestId 会留在桥卡 metadata 里。
 
 ## 许可
@@ -214,7 +215,7 @@ MIT
 | DSH 侧（Host） | `index.js` | `package.json` 的 version |
 | 画布侧 | `canvas-plugin/prompt-bridge.js` | 文件内的 `VERSION` |
 
-两边都写着同一个 `CONTRACT = 3`（当前版本 3.1.0），它是两边唯一的协议约定：
+两边都写着同一个 `CONTRACT = 3`（当前版本 3.2.0），它是两边唯一的协议约定：
 
 ```
 GET  /queue         -> { ok, contract, items: [{ id, target, requestId?, text, at, image?, images? }], nextId }

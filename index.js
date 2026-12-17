@@ -35,7 +35,7 @@ export const inject = ['tools']
  * replies through canvas_prompt with the same requestId.
  */
 const CONTRACT = 3
-const VERSION = '3.1.0'
+const VERSION = '3.2.0'
 
 /**
  * Reference images served to the canvas, id -> entry:
@@ -202,7 +202,7 @@ function archivedSessionIdsOf(ctx) {
   }
 }
 
-function pickTargetAgent(agents, config, archivedSessionIds = new Set()) {
+function pickTargetAgent(agents, config, archivedSessionIds = new Set(), recentAgentIds = []) {
   if (!agents) return { error: 'DSH 的 agents 服务未就绪' }
   const archived = archivedSessionIds && typeof archivedSessionIds.has === 'function' ? archivedSessionIds : new Set()
   const pinned = targetSessionOf(config)
@@ -223,6 +223,10 @@ function pickTargetAgent(agents, config, archivedSessionIds = new Set()) {
   }
   const topLevel = live.filter((agent) => agent && agent.session && agent.session.header && agent.session.header.origin !== 'subagent' && !(Number(agent.session.header.delegationDepth) > 0))
   const pool = topLevel.length ? topLevel : live
+  for (const id of Array.isArray(recentAgentIds) ? recentAgentIds : []) {
+    const recent = pool.find((agent) => agent && agent.id === id)
+    if (recent) return { agent: recent, warning: `已选择最近新开的会话 ${recent.id}` }
+  }
   if (pool.length === 1) return { agent: pool[0] }
   const running = pool.filter((agent) => agent.status === 'running')
   const candidates = running.length ? running : pool
@@ -303,7 +307,7 @@ function imageRequestInstruction({ requestId, requirement, language, target, ima
   ].join('\n')
 }
 
-async function handleImageRequest(req, res, ctx, config) {
+async function handleImageRequest(req, res, ctx, config, state) {
   let raw
   try {
     raw = await readBody(req, MAX_IMAGE_REQUEST_BYTES)
@@ -344,7 +348,7 @@ async function handleImageRequest(req, res, ctx, config) {
   if (!agents || !attachments) {
     return json(res, 503, { ok: false, error: 'DSH 的 agents / attachments 服务未就绪，无法接收图片请求' })
   }
-  const picked = pickTargetAgent(agents, config, archivedSessionIdsOf(ctx))
+  const picked = pickTargetAgent(agents, config, archivedSessionIdsOf(ctx), state && state.recentAgentIds)
   if (picked.error) return json(res, 409, { ok: false, error: picked.error })
   const agent = picked.agent
   try {
@@ -371,12 +375,12 @@ async function handleImageRequest(req, res, ctx, config) {
   return json(res, 200, { ok: true, accepted: true, requestId, sessionId: agent.id })
 }
 
-function createInboxServer(ctx, config) {
+function createInboxServer(ctx, config, state) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
 
     if (req.method === 'POST' && url.pathname === '/image-request') {
-      await handleImageRequest(req, res, ctx, config)
+      await handleImageRequest(req, res, ctx, config, state)
       return
     }
 
@@ -507,9 +511,27 @@ function portOf(config) {
 export function apply(ctx, config) {
   let server = null
   let listeningPort = portOf(config)
+  // 画布请求默认投递到最近新开的顶层未归档会话，而不是 UI 当前焦点
+  // （Host 侧拿不到客户端的当前选中会话）。agent/created 会记录新开/恢复的会话。
+  const state = { recentAgentIds: [] }
+  const rememberRecentAgent = (payload) => {
+    const id = payload && payload.agent && payload.agent.id
+    if (!id) return
+    const key = String(id)
+    state.recentAgentIds = [key, ...state.recentAgentIds.filter((one) => one !== key)].slice(0, 16)
+  }
+  if (typeof ctx.on === 'function') {
+    try {
+      ctx.on('agent/created', rememberRecentAgent, { global: true })
+    } catch {
+      try {
+        ctx.on('agent/created', rememberRecentAgent)
+      } catch {}
+    }
+  }
 
   try {
-    server = createInboxServer(ctx, config)
+    server = createInboxServer(ctx, config, state)
     server.listen(listeningPort, '0.0.0.0')
     server.on('error', (error) => {
       console.warn(`[canvas-prompt] 邮筒监听 ${listeningPort} 失败：${error.message}`)

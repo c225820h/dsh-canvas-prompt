@@ -41,7 +41,7 @@ DSH 插件（index.js）
 ## 图片请求的处理
 
 1. 画布 `POST /image-request`，带 `requestId`、`requirement`、`language`、`target` 和图片预览。
-2. DSH 插件选一个活跃会话（可用 `targetSession` 固定），把图片和一段清晰的指令作为一条用户消息 `followup` 给它。
+2. DSH 插件选一个活跃会话：优先插件运行期间最近 `agent/created` 的顶层未归档会话，没有记录时按「正在运行 > session seq 更大」选择，并跳过已删除/归档会话；可用 `targetSession` 固定。然后把图片和一段清晰的指令作为一条用户消息 `followup` 给它。
 3. 指令要求 agent 写完后必须调用 `canvas_prompt`，带上目标节点和同一个 `requestId`。
 4. 画布侧只让发起请求的那张桥卡处理这个 `requestId`，强制写回原目标节点，不按普通队列模式克隆新卡。等待中的 requestId 记录在节点 metadata 里，刷新不丢；超过 5 分钟自动清除，面板也可点「取消等待」。被清除/取消的 requestId 之后若收到晚到回写，只确认 DSH 队列项，不再写节点。
 
@@ -59,7 +59,7 @@ DSH 插件（index.js）
 
 ## 使用前提
 
-1. DSH 侧与画布侧插件版本一致（当前 3.1.0，`CONTRACT = 3`）。
+1. DSH 侧与画布侧插件版本一致（当前 3.2.0，`CONTRACT = 3`）。
 2. 画布页面里有「提示词桥」卡片，并连到了目标节点。
 3. 图片请求要求：至少一个活跃 DSH 会话；目标会话当前模型支持图片输入。
 4. 画布页面开着；关页时提示词留在队列里，重开补写。
@@ -73,4 +73,4 @@ DSH 插件（index.js）
 
 ## 与 DSH 侧匹配
 
-DSH 侧 `package.json` 版本和画布侧 `VERSION` 都是 3.1.0；`CONTRACT = 3`。协议不一致时画布卡片显示「协议不匹配」并停止取件，升级时两半一起换。
+DSH 侧 `package.json` 版本和画布侧 `VERSION` 都是 3.2.0；`CONTRACT = 3`。协议不一致时画布卡片显示「协议不匹配」并停止取件，升级时两半一起换。
