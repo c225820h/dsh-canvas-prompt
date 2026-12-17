@@ -15,6 +15,17 @@ export default function (runtime) {
     const MAX_IMAGE_PREVIEWS = 10;
     const IMAGE_PREVIEW_EDGE = 1024;
     const IMAGE_PREVIEW_QUALITY = 0.86;
+    const DEFAULT_SYSTEM_PROMPT = `你是 Qwen-Image 2.1 的图片编辑提示词改写器。根据用户的中文指令和输入图片，把模糊、简短的编辑要求改写成一段精确、可执行的中文编辑指令，并只输出一个 JSON 对象，字段固定为 rewritten_prompt、wh_ratio、ratio_follow，不输出任何其他文字或代码块。
+
+规则：
+1. 多图输入必须用 <image1>、<image2>… 指代，并明确每张图的角色（人物、服装、姿势、场景各来自哪张，画布或构图基准是哪张）；单图输入不用标签。
+2. 只修改用户指定的属性，并把这一改动写得充分、明确；其余内容用一句"保持……不变"概括，不逐项复述未改动的元素。
+3. 被改动的属性写到可观察的具体程度：人物身份特征、发型发饰、服装逐件（颜色、材质、款式、配饰）、姿势（肢体位置、朝向、重心、视角）、景别与构图、背景、光线、材质质感；所有细节只能来自图片与用户要求，不得编造。
+4. 当任务是"给这个人物出一张新图"（写真、换装、合成、换场景）时，主动构建场景、光线、构图与氛围。
+5. rewritten_prompt 是单段连续中文，不含换行；不写分辨率或画幅比例；尽量用肯定句（"保持……不变"），不写"禁止……"。
+6. 尺寸：用户指定了比例或横竖版时，wh_ratio 填对应比例、ratio_follow 留空；否则按画布图填 ratio_follow（多图选构图/景别来源的那张，单图填 <image1>；扩图、三视图/多宫格按规则推导 wh_ratio）；wh_ratio 与 ratio_follow 互斥，有值的一方决定输出尺寸。
+7. 图片中可见文字必须用引号给出原文字符，并按其原有语言书写；没有文字就不要在提示词中提及文字。
+8. 只输出 JSON：{"rewritten_prompt":"...","wh_ratio":"","ratio_follow":"<imageX>"}`;
     // 克隆新卡时剔掉的字段：上一轮的运行结果与任务状态。
     // 留着会让新卡顶着旧图、旧任务 ID 和旧错误，看起来像没生效。
     const RESULT_KEYS = [
@@ -247,7 +258,7 @@ export default function (runtime) {
             context.fillRect(0, 0, targetWidth, targetHeight);
             context.drawImage(bitmap || image, 0, 0, targetWidth, targetHeight);
             const dataUrl = canvas.toDataURL("image/jpeg", IMAGE_PREVIEW_QUALITY);
-            return { mediaType: "image/jpeg", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
+            return { mediaType: "image/jpeg", data: dataUrl.slice(dataUrl.indexOf(",") + 1), width, height };
         } finally {
             if (bitmap && typeof bitmap.close === "function") bitmap.close();
             if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -263,6 +274,114 @@ export default function (runtime) {
             previews.push({ ...preview, name: `${String(titleOf(node) || "image").slice(0, 60)}.jpg` });
         }
         return previews;
+    }
+
+    function systemPromptOf(meta) {
+        const value = meta?.bridgeSystemPrompt;
+        return typeof value === "string" ? value : DEFAULT_SYSTEM_PROMPT;
+    }
+
+    /**
+     * DSH 侧的 /image-request 把 requirement 原样放进“用户要求”。
+     * 系统提示词并入 requirement 传给 DSH，DSH 侧不需要额外协议字段。
+     */
+    function composeRequirementForDsh(systemPrompt, requirement) {
+        const system = String(systemPrompt || "").trim();
+        const request = String(requirement || "").trim();
+        if (!system) return request;
+        return [
+            "【系统提示词（必须遵守；其中的“只输出 JSON / 不要输出其他文字”指下面要求通过 canvas_prompt 回写的 prompt 内容本身）】",
+            system,
+            "",
+            "【用户指令】",
+            request || "（用户没有填写额外指令，请按系统提示词和图片完成）",
+            "",
+            "【交付方式】请仍然调用 canvas_prompt 工具回写：把按系统提示词得到的最终结果原样放进 prompt 参数（默认是一个只含 rewritten_prompt、wh_ratio、ratio_follow 的 JSON 字符串）；这是本次任务的交付方式，不要在聊天里只输出结果，也不要省略工具调用。",
+        ].join("\n");
+    }
+
+    /** 解析 DSH 回写的 JSON 结果；解析不出 rewritten_prompt 时返回 null，调用方按普通文本处理。 */
+    function parseStructuredImageReply(text) {
+        let raw = String(text || "").trim();
+        if (!raw) return null;
+        const fence = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(raw);
+        if (fence) raw = fence[1].trim();
+        const tryParse = (candidate) => {
+            try {
+                const value = JSON.parse(candidate);
+                return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+            } catch {
+                return null;
+            }
+        };
+        let data = tryParse(raw);
+        if (!data) {
+            const start = raw.indexOf("{");
+            const end = raw.lastIndexOf("}");
+            if (start >= 0 && end > start) data = tryParse(raw.slice(start, end + 1));
+        }
+        if (!data || typeof data.rewritten_prompt !== "string" || !data.rewritten_prompt.trim()) return null;
+        return {
+            prompt: data.rewritten_prompt.trim(),
+            whRatio: String(data.wh_ratio ?? "").trim(),
+            ratioFollow: String(data.ratio_follow ?? "").trim(),
+        };
+    }
+
+    /** 与画布 Qwen Image 2.1 编辑设置里的 qwenCanvasSize 一致。 */
+    function qwenCanvasSize(resolution, ratio) {
+        const value = Number(resolution);
+        const area = value > 0 ? value : 1024;
+        const [width, height] = String(ratio).split(":").map(Number);
+        if (!width || !height) return "";
+        const snap = (number) => Math.max(256, Math.round(number / 32) * 32);
+        return `${snap(Math.sqrt(area * area * (width / height)))}x${snap(Math.sqrt(area * area * (height / width)))}`;
+    }
+
+    function normalizeRatioValue(value) {
+        const raw = String(value || "").trim().replace(/：/g, ":").replace(/[xX×]/g, ":");
+        const match = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(raw);
+        if (!match) return "";
+        const width = Number(match[1]);
+        const height = Number(match[2]);
+        if (!(width > 0 && height > 0)) return "";
+        return `${match[1]}:${match[2]}`;
+    }
+
+    function ratioFromDimensions(width, height) {
+        let w = Math.round(Number(width));
+        let h = Math.round(Number(height));
+        if (!(w > 0 && h > 0)) return "";
+        const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+        const divisor = gcd(w, h);
+        w /= divisor;
+        h /= divisor;
+        return `${w}:${h}`;
+    }
+
+    /**
+     * 把 wh_ratio / ratio_follow 落到目标图片节点的 Qwen 编辑参数：
+     *   wh_ratio -> params.editCanvasRatio + editCanvasSize
+     *   ratio_follow <image1> -> 跟随首图（auto）
+     *   ratio_follow <imageN> -> 用本次发送的第 N 张图的宽高比设置输出尺寸
+     */
+    function structuredImageResultParams(target, result, pending) {
+        if (!target || generationModeOf(target) !== "image") return null;
+        const current = target.metadata?.params && typeof target.metadata.params === "object" ? { ...target.metadata.params } : {};
+        const resolution = Number(current.resolution) > 0 ? Number(current.resolution) : 1024;
+        const ratio = normalizeRatioValue(result.whRatio);
+        if (ratio) {
+            return { ...current, editCanvasRatio: ratio, editCanvasSize: qwenCanvasSize(resolution, ratio) };
+        }
+        const followMatch = /^(?:<\s*)?image\s*(\d+)(?:\s*>)?$/i.exec(String(result.ratioFollow || "").trim());
+        if (!followMatch) return null;
+        const index = Number(followMatch[1]);
+        if (!(index > 0)) return null;
+        if (index === 1) return { ...current, editCanvasRatio: "auto", editCanvasSize: "" };
+        const size = Array.isArray(pending?.imageSizes) ? pending.imageSizes[index - 1] : null;
+        const imageRatio = size ? ratioFromDimensions(size.width, size.height) : "";
+        if (!imageRatio) return null;
+        return { ...current, editCanvasRatio: imageRatio, editCanvasSize: qwenCanvasSize(resolution, imageRatio) };
     }
 
     async function postCanvasImageRequest(base, payload) {
@@ -601,6 +720,8 @@ export default function (runtime) {
                             continue;
                         }
 
+                        const structured = requestId ? parseStructuredImageReply(text) : null;
+                        const promptText = structured ? structured.prompt : text;
                         const mode = shouldRun ? generationModeOf(match) : "";
                         // 看图请求的回复直接写回原目标节点，不按队列模式克隆新卡。
                         // 连线卡只吃第一条（bridgeFirstDone 标记）；之后每一条各建一张新卡，
@@ -658,7 +779,12 @@ export default function (runtime) {
                         }
 
                         if (reuse) {
-                            ops = [{ type: "update_node", id: match.id, metadata: patchFor(match, text) }];
+                            const metadataPatch = { ...patchFor(match, promptText) };
+                            if (structured) {
+                                const params = structuredImageResultParams(match, structured, pendingRequest);
+                                if (params) metadataPatch.params = params;
+                            }
+                            ops = [{ type: "update_node", id: match.id, metadata: metadataPatch }];
                             if (mode) ops.push({ type: "run_generation", nodeId: match.id, mode });
                         } else {
                             spawned += 1;
@@ -686,7 +812,7 @@ export default function (runtime) {
                                     position: clonePos,
                                     width: match.width,
                                     height: match.height,
-                                    metadata: { ...pristine, ...patchFor(match, text) },
+                                    metadata: { ...pristine, ...patchFor(match, promptText) },
                                 },
                             ];
                             for (const source of sources) ops.push({ type: "connect_nodes", fromNodeId: source.id, toNodeId: id });
@@ -886,6 +1012,7 @@ export default function (runtime) {
             const value = (ctx.node?.metadata || {}).bridgeLanguage;
             return value === "zh" || value === "en" || value === "ja" ? value : "";
         });
+        const [systemPrompt, setSystemPrompt] = useState(() => systemPromptOf(ctx.node?.metadata));
         const [sendingImage, setSendingImage] = useState(false);
         const sendingImageRef = useRef(false);
 
@@ -927,6 +1054,7 @@ export default function (runtime) {
             setRequirement(String((ctx.node?.metadata || {}).bridgeRequirement || ""));
             const value = (ctx.node?.metadata || {}).bridgeLanguage;
             setLanguage(value === "zh" || value === "en" || value === "ja" ? value : "");
+            setSystemPrompt(systemPromptOf(ctx.node?.metadata));
         }, [ctx.node?.id]);
 
         const persistRequirement = () => {
@@ -938,6 +1066,18 @@ export default function (runtime) {
         const changeLanguage = (value) => {
             setLanguage(value);
             ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeLanguage: value } }]);
+        };
+
+        const persistSystemPrompt = () => {
+            const current = (ctx.node?.metadata || {}).bridgeSystemPrompt;
+            const baseline = typeof current === "string" ? current : DEFAULT_SYSTEM_PROMPT;
+            if (systemPrompt === baseline) return;
+            ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeSystemPrompt: systemPrompt } }]);
+        };
+
+        const resetSystemPrompt = () => {
+            setSystemPrompt(DEFAULT_SYSTEM_PROMPT);
+            ctx.applyOps([{ type: "update_node", id: ctx.node.id, metadata: { bridgeSystemPrompt: DEFAULT_SYSTEM_PROMPT } }]);
         };
 
         const sendImageRequest = async () => {
@@ -966,6 +1106,7 @@ export default function (runtime) {
                     requirement: requirement.trim(),
                     language,
                     images: previews.length,
+                    imageSizes: previews.map((preview) => ({ width: preview.width, height: preview.height })),
                 };
                 ctx.applyOps([
                     {
@@ -974,6 +1115,7 @@ export default function (runtime) {
                         metadata: {
                             bridgeRequirement: requirement.trim(),
                             bridgeLanguage: language,
+                            bridgeSystemPrompt: systemPrompt,
                             bridgeImageRequests: pending,
                         },
                     },
@@ -981,10 +1123,10 @@ export default function (runtime) {
                 try {
                     await postCanvasImageRequest(bridgeBase, {
                         requestId,
-                        requirement: requirement.trim(),
+                        requirement: composeRequirementForDsh(systemPrompt, requirement),
                         language,
                         target: target.id,
-                        images: previews,
+                        images: previews.map(({ mediaType, data, name }) => ({ mediaType, data, name })),
                     });
                     setStatus(`已发送 ${previews.length} 张图给 DSH，等它写回提示词…`);
                 } catch (error) {
@@ -1207,6 +1349,44 @@ export default function (runtime) {
                 imagePending
                     ? h("div", { style: { fontSize: 10, color: ACCENT, lineHeight: 1.45 } }, `等待 DSH 写回：${imagePending} 个请求`)
                     : null,
+            ),
+
+            // 系统提示词
+            h(
+                Section,
+                { palette, label: "系统提示词", hint: "发给 DSH 的任务规范" },
+                h("textarea", {
+                    value: systemPrompt,
+                    rows: 7,
+                    "data-bridge-system-prompt": "true",
+                    spellCheck: false,
+                    onChange: (event) => setSystemPrompt(event.target.value),
+                    onBlur: persistSystemPrompt,
+                    style: {
+                        ...inputStyle,
+                        height: "auto",
+                        minHeight: 120,
+                        padding: "6px 9px",
+                        fontFamily: 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+                        lineHeight: 1.5,
+                        resize: "vertical",
+                    },
+                }),
+                h(
+                    "div",
+                    { style: { ...row, justifyContent: "space-between" } },
+                    h(
+                        "span",
+                        { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
+                        "默认是 Qwen-Image 2.1 提示词改写规范；清空则按普通提示词处理",
+                    ),
+                    h(Button, { size: "small", onClick: resetSystemPrompt }, "恢复默认"),
+                ),
+                h(
+                    "div",
+                    { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
+                    "会随图片请求一起发给 DSH。若 DSH 返回 rewritten_prompt / wh_ratio / ratio_follow 的 JSON，画布写回 rewritten_prompt，并按 wh_ratio / ratio_follow 设置 Qwen 编辑画布比例。",
+                ),
             ),
 
             // 队列

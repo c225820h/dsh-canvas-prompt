@@ -32,6 +32,8 @@ DSH 插件（index.js）
 - **邮筒地址**：默认 `http://192.168.3.150:8799`，可改。
 - **写入后自动生成**：写入后是否立刻对该节点触发 `run_generation`。
 - **让 DSH 写提示词**：需求/风格输入框、输出语言、发送按钮；显示参考图数量。
+- **系统提示词**：默认是 Qwen-Image 2.1 提示词改写规范（要求返回 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON），可以改写或清空，带「恢复默认」。它会被并入本次请求的 `requirement` 发给 DSH，所以 DSH 侧无需升级。
+- **JSON 回写**：DSH 返回可解析的 `rewritten_prompt` JSON 时，画布只把 `rewritten_prompt` 写进目标节点；`wh_ratio` 设置 Qwen 编辑的 `params.editCanvasRatio` / `editCanvasSize`，`ratio_follow` 的 `<image1>` 用「跟随首图」，`<imageN>` 按第 N 张参考图比例计算尺寸。解析不到 JSON 或字段缺失时按普通文本写回。
 - **队列 / 克隆卡 / 连接测试**：和旧版一样。
 
 发给 DSH 的参考图取目标节点上游的图片节点；目标节点没有上游图片时取这张桥卡自己上游的图片。图片先缩成长边 1024 的 JPEG 预览，最多 10 张。原图留在画布。
