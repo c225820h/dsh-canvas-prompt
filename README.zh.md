@@ -20,7 +20,7 @@ DSH 侧插件（本仓库根目录 index.js）                画布侧「提示
 
 两半是**两套独立安装**，互不代劳：DSH 侧装一次全局通用；画布侧是静态文件，**哪个画布实例要用，就单独往那份目录放一份**。
 
-> ⚠️ 版本前提：看图写提示词需要 DSH 侧与画布侧都升级到 **v3.0.0（CONTRACT = 3）**。旧版只能发提示词；协议不一致时画布卡片会显示「协议不匹配」并停止取件。
+> ⚠️ 版本前提：看图写提示词需要 DSH 侧与画布侧都升级到 **v3.1.0（CONTRACT = 3）**。旧版只能发提示词；协议不一致时画布卡片会显示「协议不匹配」并停止取件。
 
 ---
 
@@ -136,7 +136,8 @@ canvas_prompt { prompt: "雨夜街口红裙女子，逆光，镜头浅景深" }
    - 画布把图片缩成长边 1024 的 JPEG 预览，连同需求、目标节点、requestId POST 到 DSH 的 `/image-request`。
    - DSH 把图片和要求作为一条用户消息追加到当前活跃会话（DSH 里的 agent 会真正看到图），并在消息里要求它写完后调用 `canvas_prompt`，带上 `target` 和 `requestId`。
    - 发起请求的那张桥卡只认自己的 requestId，直接把提示词写回原目标节点，不按普通队列模式克隆新卡；等待中的 requestId 存在节点 metadata 里，刷新页面不丢。
-   - 前提：至少有一个 DSH 会话在线，且目标会话当前模型支持图片输入。有多个会话时默认选最近活跃的；可以在 DSH 插件配置里用 `targetSession` 固定会话 ID。
+   - 前提：至少有一个可用的 DSH 会话在线，且目标会话当前模型支持图片输入。有多个会话时默认选最近活跃的；可以在 DSH 插件配置里用 `targetSession` 固定会话 ID。
+   - 自动选会话会跳过 DSH 里「已删除 / 归档」的会话。DSH 的删除实际是归档：会话的 Agent 可能还在列表里，但它的新消息会被 DSH 拦截，不会处理，也不会回写。若只剩已删除/归档的会话，发送会直接报错，请先在 DSH 打开一个新会话或恢复原会话。
    - 面板里还有「系统提示词」输入框，默认是 Qwen-Image 2.1 提示词改写规范（要求只输出 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON）。它随本次请求并入 `requirement` 发给 DSH，不需要修改或重启 DSH 侧。
    - 如果 DSH 把这种 JSON 写回，画布只取 `rewritten_prompt` 写进目标节点；`wh_ratio` 映射到 Qwen 编辑画布的 `params.editCanvasRatio` / `params.editCanvasSize`，`ratio_follow` 的 `<image1>` 对应「跟随首图」，`<imageN>` 按第 N 张参考图的比例计算输出尺寸。解析不到 JSON 时按普通文本写回。
    - 等待超过 5 分钟会自动从节点上清除；面板有「取消等待」按钮，DSH 会话被删或一直不回写时可以立即解除。清除/取消后即使 DSH 晚到回写，画布也只确认队列、不再写节点。
@@ -213,7 +214,7 @@ MIT
 | DSH 侧（Host） | `index.js` | `package.json` 的 version |
 | 画布侧 | `canvas-plugin/prompt-bridge.js` | 文件内的 `VERSION` |
 
-两边都写着同一个 `CONTRACT = 3`（当前版本 3.0.0），它是两边唯一的协议约定：
+两边都写着同一个 `CONTRACT = 3`（当前版本 3.1.0），它是两边唯一的协议约定：
 
 ```
 GET  /queue         -> { ok, contract, items: [{ id, target, requestId?, text, at, image?, images? }], nextId }

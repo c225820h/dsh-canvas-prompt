@@ -35,6 +35,7 @@ export const inject = ['tools']
  * replies through canvas_prompt with the same requestId.
  */
 const CONTRACT = 3
+const VERSION = '3.1.0'
 
 /**
  * Reference images served to the canvas, id -> entry:
@@ -191,18 +192,37 @@ function targetSessionOf(config) {
   return String(optionOf(config, 'targetSession') || '').trim()
 }
 
-function pickTargetAgent(agents, config) {
+function archivedSessionIdsOf(ctx) {
+  try {
+    const registry = (typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined) || (ctx && ctx.workspaceRegistry)
+    const ids = registry && registry.archivedSessionIds
+    return new Set(Array.isArray(ids) ? ids.map((id) => String(id)) : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function pickTargetAgent(agents, config, archivedSessionIds = new Set()) {
   if (!agents) return { error: 'DSH 的 agents 服务未就绪' }
+  const archived = archivedSessionIds && typeof archivedSessionIds.has === 'function' ? archivedSessionIds : new Set()
   const pinned = targetSessionOf(config)
   if (pinned) {
     const agent = typeof agents.get === 'function' ? agents.get(pinned) : undefined
     if (!agent) return { error: `固定的目标会话 ${pinned} 当前不在线` }
+    if (archived.has(pinned)) return { error: `固定的目标会话 ${pinned} 已被删除/归档，DSH 不会再处理它的消息；请恢复该会话或换一个 targetSession` }
     return { agent }
   }
-  const live = typeof agents.list === 'function' ? agents.list() : []
+  const allLive = typeof agents.list === 'function' ? agents.list() : []
+  const live = allLive.filter((agent) => {
+    const id = agent && agent.session && agent.session.header && agent.session.header.id
+    return !id || !archived.has(id)
+  })
+  if (!live.length) {
+    if (allLive.length) return { error: '当前只有已删除/归档的 DSH 会话；被删除的会话不会再被 DSH 处理。请在 DSH 里打开一个新会话（或恢复原会话）后再发送' }
+    return { error: '没有活跃的 DSH 会话；请先在 DSH 中打开一个会话' }
+  }
   const topLevel = live.filter((agent) => agent && agent.session && agent.session.header && agent.session.header.origin !== 'subagent' && !(Number(agent.session.header.delegationDepth) > 0))
   const pool = topLevel.length ? topLevel : live
-  if (!pool.length) return { error: '没有活跃的 DSH 会话；请先在 DSH 中打开一个会话' }
   if (pool.length === 1) return { agent: pool[0] }
   const running = pool.filter((agent) => agent.status === 'running')
   const candidates = running.length ? running : pool
@@ -324,7 +344,7 @@ async function handleImageRequest(req, res, ctx, config) {
   if (!agents || !attachments) {
     return json(res, 503, { ok: false, error: 'DSH 的 agents / attachments 服务未就绪，无法接收图片请求' })
   }
-  const picked = pickTargetAgent(agents, config)
+  const picked = pickTargetAgent(agents, config, archivedSessionIdsOf(ctx))
   if (picked.error) return json(res, 409, { ok: false, error: picked.error })
   const agent = picked.agent
   try {
@@ -369,7 +389,7 @@ function createInboxServer(ctx, config) {
       return res.end()
     }
     if (req.method === 'GET' && url.pathname === '/health') {
-      return json(res, 200, { ok: true, contract: CONTRACT, pending: inbox.items.length })
+      return json(res, 200, { ok: true, contract: CONTRACT, version: VERSION, pending: inbox.items.length })
     }
     if (req.method === 'GET' && url.pathname.startsWith('/img/')) {
       const id = url.pathname.slice('/img/'.length)
