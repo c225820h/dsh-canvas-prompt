@@ -35,7 +35,7 @@ export const inject = ['tools']
  * replies through canvas_prompt with the same requestId.
  */
 const CONTRACT = 3
-const VERSION = '3.2.1'
+const VERSION = '3.2.2'
 
 /**
  * Reference images served to the canvas, id -> entry:

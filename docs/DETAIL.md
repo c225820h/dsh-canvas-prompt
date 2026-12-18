@@ -32,8 +32,8 @@ DSH 插件（index.js）
 - **邮筒地址**：默认 `http://192.168.3.150:8799`，可改。
 - **写入后自动生成**：写入后是否立刻对该节点触发 `run_generation`。
 - **让 DSH 写提示词**：需求/风格输入框、输出语言、发送按钮；显示参考图数量。
-- **系统提示词**：默认是 Qwen-Image 2.1 提示词改写规范（要求返回 `rewritten_prompt` / `wh_ratio` / `ratio_follow` 的 JSON），可以改写或清空，带「恢复默认」。它会被并入本次请求的 `requirement` 发给 DSH，所以 DSH 侧无需升级。
-- **JSON 回写**：DSH 返回可解析的 `rewritten_prompt` JSON 时，画布只把 `rewritten_prompt` 写进目标节点；`wh_ratio`、`ratio_follow` 目前不处理，画布不会修改目标节点的分辨率和比例。解析不到 JSON 或字段缺失时按普通文本写回。
+- **系统提示词**：默认是姿势迁移提示词（Change the pose of the person in `<image2>` to match the pose in `<image1>` …），以 `<image1>` 为姿势参考、`<image2>` 为人物，可以改写或清空，带「恢复默认」。它会被并入本次请求的 `requirement` 发给 DSH，所以 DSH 侧无需升级。
+- **JSON 回写兼容**：DSH 返回可解析的 `rewritten_prompt` JSON 时，画布只把 `rewritten_prompt` 写进目标节点；`wh_ratio`、`ratio_follow` 不处理，画布不会修改目标节点的分辨率和比例。普通文本按原样写回。
 - **队列 / 克隆卡 / 连接测试**：和旧版一样。
 
 发给 DSH 的参考图取目标节点上游的图片节点或图库节点（PoseAtlas / SMB 图库里「确认使用」后写入 `metadata.selectedImage` 的图）；目标节点没有上游图片时取这张桥卡自己上游的图片。图片先缩成长边 1024 的 JPEG 预览，最多 10 张。原图留在画布。
@@ -59,7 +59,7 @@ DSH 插件（index.js）
 
 ## 使用前提
 
-1. DSH 侧与画布侧插件版本一致（当前 3.2.1，`CONTRACT = 3`）。
+1. DSH 侧与画布侧插件版本一致（当前 3.2.2，`CONTRACT = 3`）。
 2. 画布页面里有「提示词桥」卡片，并连到了目标节点。
 3. 图片请求要求：至少一个活跃 DSH 会话；目标会话当前模型支持图片输入。
 4. 画布页面开着；关页时提示词留在队列里，重开补写。
@@ -73,4 +73,4 @@ DSH 插件（index.js）
 
 ## 与 DSH 侧匹配
 
-DSH 侧 `package.json` 版本和画布侧 `VERSION` 都是 3.2.1；`CONTRACT = 3`。协议不一致时画布卡片显示「协议不匹配」并停止取件，升级时两半一起换。
+DSH 侧 `package.json` 版本和画布侧 `VERSION` 都是 3.2.2；`CONTRACT = 3`。协议不一致时画布卡片显示「协议不匹配」并停止取件，升级时两半一起换。

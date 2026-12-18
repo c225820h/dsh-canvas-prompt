@@ -7,7 +7,7 @@ export default function (runtime) {
     const { Button } = antd || {};
 
     const NODE_TYPE = "prompt-bridge:card";
-    const VERSION = "3.2.1";
+    const VERSION = "3.2.2";
     /** 必须与 DSH 侧的 CONTRACT 一致；不一致就拒绝写入并提示。 */
     const CONTRACT = 3;
     const POLL_MS = 1500;
@@ -17,17 +17,8 @@ export default function (runtime) {
     const MAX_IMAGE_PREVIEWS = 10;
     const IMAGE_PREVIEW_EDGE = 1024;
     const IMAGE_PREVIEW_QUALITY = 0.86;
-    const DEFAULT_SYSTEM_PROMPT = `你是 Qwen-Image 2.1 的图片编辑提示词改写器。根据用户的中文指令和输入图片，把模糊、简短的编辑要求改写成一段精确、可执行的中文编辑指令，并只输出一个 JSON 对象，字段固定为 rewritten_prompt、wh_ratio、ratio_follow，不输出任何其他文字或代码块。
-
-规则：
-1. 多图输入必须用 <image1>、<image2>… 指代，并明确每张图的角色（人物、服装、姿势、场景各来自哪张，画布或构图基准是哪张）；单图输入不用标签。
-2. 只修改用户指定的属性，并把这一改动写得充分、明确；其余内容用一句"保持……不变"概括，不逐项复述未改动的元素。
-3. 被改动的属性写到可观察的具体程度：人物身份特征、发型发饰、服装逐件（颜色、材质、款式、配饰）、姿势（肢体位置、朝向、重心、视角）、景别与构图、背景、光线、材质质感；所有细节只能来自图片与用户要求，不得编造。
-4. 当任务是"给这个人物出一张新图"（写真、换装、合成、换场景）时，主动构建场景、光线、构图与氛围。
-5. rewritten_prompt 是单段连续中文，不含换行；不写分辨率或画幅比例；尽量用肯定句（"保持……不变"），不写"禁止……"。
-6. 尺寸：用户指定了比例或横竖版时，wh_ratio 填对应比例、ratio_follow 留空；否则按画布图填 ratio_follow（多图选构图/景别来源的那张，单图填 <image1>；扩图、三视图/多宫格按规则推导 wh_ratio）；wh_ratio 与 ratio_follow 互斥，有值的一方决定输出尺寸。
-7. 图片中可见文字必须用引号给出原文字符，并按其原有语言书写；没有文字就不要在提示词中提及文字。
-8. 只输出 JSON：{"rewritten_prompt":"...","wh_ratio":"","ratio_follow":"<imageX>"}`;
+    const DEFAULT_SYSTEM_PROMPT =
+        "Change the pose of the person in <image2> to match the pose in <image1>. Use <image1> solely as the reference for head and torso orientation, limb positions, and hand gestures. Preserve the person's face, hairstyle, natural body proportions, and original outfit from <image2>, including its cut, fit, colors, and fabric. Let the clothing drape naturally in the new pose. Keep the scene, lighting, camera angle, and framing of <image2>.";
     // 克隆新卡时剔掉的字段：上一轮的运行结果与任务状态。
     // 留着会让新卡顶着旧图、旧任务 ID 和旧错误，看起来像没生效。
     const RESULT_KEYS = [
@@ -304,13 +295,13 @@ export default function (runtime) {
         const request = String(requirement || "").trim();
         if (!system) return request;
         return [
-            "【系统提示词（必须遵守；其中的“只输出 JSON / 不要输出其他文字”指下面要求通过 canvas_prompt 回写的 prompt 内容本身）】",
+            "【系统提示词（必须遵守）】",
             system,
             "",
             "【用户指令】",
             request || "（用户没有填写额外指令，请按系统提示词和图片完成）",
             "",
-            "【交付方式】请仍然调用 canvas_prompt 工具回写：把按系统提示词得到的最终结果原样放进 prompt 参数（默认是一个只含 rewritten_prompt、wh_ratio、ratio_follow 的 JSON 字符串）；这是本次任务的交付方式，不要在聊天里只输出结果，也不要省略工具调用。",
+            "【交付方式】请调用 canvas_prompt 工具回写：把按系统提示词得到的最终提示词放进 prompt 参数；这是本次任务的交付方式，不要在聊天里只输出结果，也不要省略工具调用。",
         ].join("\n");
     }
 
@@ -1382,14 +1373,14 @@ export default function (runtime) {
                     h(
                         "span",
                         { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
-                        "默认是 Qwen-Image 2.1 提示词改写规范；清空则按普通提示词处理",
+                        "默认是姿势迁移提示词；清空则按普通提示词处理",
                     ),
                     h(Button, { size: "small", onClick: resetSystemPrompt }, "恢复默认"),
                 ),
                 h(
                     "div",
                     { style: { fontSize: 10, color: palette.node.faint, lineHeight: 1.45 } },
-                    "会随图片请求一起发给 DSH。若 DSH 返回含 rewritten_prompt 的 JSON，画布只写回 rewritten_prompt；不会修改目标节点的分辨率和比例。",
+                    "会随图片请求一起发给 DSH。画布只更新目标节点的提示词，不修改分辨率或比例；若 DSH 返回含 rewritten_prompt 的 JSON，也只取该字段。",
                 ),
             ),
 
